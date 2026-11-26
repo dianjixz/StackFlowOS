@@ -43,9 +43,68 @@ _LOOKUP_MAX_CHARS = 28
 _ACTION_HINT = re.compile(
     r"(下达|派工|派个|创建|新建|建一?个|加一?个|添加|删除|删掉|移除|改成|"
     r"改为|修改|修复|实现|改造|重写|重做|更新|配置|设置|启动|停止|终止|"
-    r"执行|跑一下|巡检|部署|提交|合并|回滚|升级|安装|"
+    r"执行|跑一下|巡检|部署|提交|合并|回滚|升级|安装|停下|停掉|取消|关闭|"
+    r"暂停|恢复|"
     r"\b(create|build|make|add|remove|delete|fix|refactor|update|configure|"
     r"start|stop|run|deploy|install|upgrade)\b)")
+
+#: A message can name one worker ("agent-coder-5", "coder 工人 5", "工人 5")
+#: or one task ("t-18").  Answering that with the project-wide card was the
+#: 2026-11-26 complaint: "coder 工人 5 在做什么" returned the p-3 dashboard.
+#: Role ids that can appear in ``agent-<role>-<n>``.  Kept in sync with
+#: ``agents.roles.ROLES`` by tests/test_chat_routing.py: importing the agents
+#: package here would drag the whole runtime (brain/runner/supervisor) into the
+#: chat module, and the chat is also used in offline mode.
+_ROLE_IDS = ("lead", "coder", "tester", "reviewer", "architect",
+             "researcher", "aggregator", "assistant")
+_AGENT_ID_RE = re.compile("agent-(" + "|".join(_ROLE_IDS) + r")-(\d+)", re.I)
+_ROLE_WORD = {
+    "coder": "coder", "编码": "coder", "工程师": "coder",
+    "tester": "tester", "测试": "tester",
+    "reviewer": "reviewer", "评审": "reviewer",
+    "lead": "lead", "主管": "lead",
+    "architect": "architect", "架构师": "architect",
+    "researcher": "researcher", "调研": "researcher",
+    "aggregator": "aggregator", "汇总": "aggregator",
+    "assistant": "assistant", "助手": "assistant",
+}
+#: Longest alias first: "测试" must win over a shorter accidental prefix.
+_ROLE_ALIAS = "(" + "|".join(sorted(_ROLE_WORD, key=len, reverse=True)) + ")"
+#: "测试 3 个用例" is a quantity, not tester #3: refuse numbers followed by a
+#: measure word.
+_ROLE_NUM_RE = re.compile(
+    _ROLE_ALIAS + r"\s*[.·]?\s*(?:工人)?\s*(\d+)"
+    r"(?!\s*[名位人条份项款张篇句段页行字台套组批点步下次遍轮个天分秒时])",
+    re.I)
+_WORKER_NUM_RE = re.compile(r"工人\s*(\d+)")
+_TASK_ID_RE = re.compile(r"\bt-(\d+)\b", re.I)
+
+#: Naming a worker/task is a *lookup* only when the sentence asks about it
+#: ("t-18 为什么阻塞", "工人 5 在做什么").  An imperative ("工人 5 汇报一下",
+#: "把 t-18 交给 tester") must reach the model instead of a detail card.
+_DETAIL_CLUE_RE = re.compile(
+    r"(在做什么|在干嘛|干什么|干到哪|到哪|在哪|状态|进度|怎么样|怎么办|怎么弄|"
+    r"怎么回事|为什么|如何|卡|忙|什么时候|哪里|哪儿|最近|情况|问题|结果|做完|"
+    r"完成|第几步|到第|有没有)")
+
+#: Questions addressed to the assistant itself ("你觉得怎么样", "你在做什么").
+#: They must reach the model: the status card once answered a personal
+#: question with project progress.
+_SELF_QUESTION_RE = re.compile(
+    r"你(?![们的]).{0,12}(觉得|觉的|感觉|舒服|难受|累|喜欢|在做什么|在干嘛|"
+    r"干什么|还好吗|怎么样)")
+
+#: A status *lookup* has to name something in the system.  A bare "怎么样"
+#: is a conversational question, not a dashboard request.
+_SYSTEM_NOUN_RE = re.compile(
+    r"(项目|任务|系统|看板|单元|审批|工人|agent|状态|进度|在跑|运行|"
+    r"p-\d+|t-\d+)", re.I)
+
+_STATUS_ZH = {"queued": "排队中", "spawning": "启动中", "working": "工作中",
+              "waiting": "等待中", "idle": "空闲", "blocked": "阻塞",
+              "failed": "失败", "dead": "已退出", "done": "已完成"}
+_TASK_STATUS_ZH = {"todo": "待办", "doing": "进行中", "review": "待审",
+                   "blocked": "阻塞", "done": "已完成"}
 
 
 def _clip(text: str, limit: int) -> str:
@@ -255,6 +314,10 @@ class ChatService:
             return await self._do_create_project(text)
         if intent == "status":
             return self._status_text()
+        if intent == "agent_detail":
+            return self._agent_detail_text(text)
+        if intent == "task_detail":
+            return self._task_detail_text(text)
         if intent == "projects":
             return self._projects_text()
         if intent == "approval_action":
@@ -269,6 +332,11 @@ class ChatService:
 
     def _detect_intent(self, text: str) -> str:
         low = text.lower()
+        # A personal question ("你觉得怎么样", "你觉得新建一个项目怎么样") is a
+        # conversation: it must reach the model.  Checked first so an opinion
+        # phrase can never trigger a real create/attach as a side effect.
+        if _SELF_QUESTION_RE.search(text):
+            return "chat"
         if re.search(r"(打开|接入|导入|挂载|open|attach|import)", low) and re.search(
                 r"(?:~|/)[A-Za-z0-9._~+/@%-]{2,}", text):
             return "attach_project"
@@ -285,8 +353,17 @@ class ChatService:
                      r"(一个|个|新的)?\s*(项目)?", low) and re.search(
                          r"(项目|游戏|工具|网站|系统|应用|服务|脚本|报告|调研)", low):
             return "create_project"
+        # Naming one worker or one task is a lookup for *that* object; the
+        # project-wide card answers a different question.  The sentence has to
+        # actually ask about it, or an imperative gets swallowed as a card.
+        entity = self._entity_ref(text)
+        if (entity and self._looks_like_lookup(text)
+                and _DETAIL_CLUE_RE.search(text)):
+            return entity
         if re.search(r"(状态|进度|在跑|在做什么|怎么样|如何了|summary|status|progress)", low):
-            return "status" if self._looks_like_lookup(text) else "chat"
+            if not self._looks_like_lookup(text):
+                return "chat"
+            return "status" if _SYSTEM_NOUN_RE.search(text) else "chat"
         if re.search(r"(项目列表|有哪些项目|projects)", low):
             return "projects" if self._looks_like_lookup(text) else "chat"
         if re.search(r"(apr-[0-9a-f]+)", low) and re.search(
@@ -309,6 +386,155 @@ class ChatService:
                          text or "")
         return (len(compact) <= _LOOKUP_MAX_CHARS
                 and not _ACTION_HINT.search(text or ""))
+
+    # -- object-level lookups ---------------------------------------------
+    def _entity_ref(self, text: str) -> str:
+        """Return the detail intent when the sentence names one object."""
+        if _TASK_ID_RE.search(text or ""):
+            return "task_detail"
+        if (_AGENT_ID_RE.search(text or "") or _ROLE_NUM_RE.search(text or "")
+                or _WORKER_NUM_RE.search(text or "")):
+            return "agent_detail"
+        return ""
+
+    def _snapshot(self) -> dict:
+        try:
+            return self.app.snapshot() or {}
+        except Exception:
+            return {}
+
+    def _agent_candidates(self, text: str, snap: dict | None = None) -> list[dict]:
+        """Every worker the sentence could mean, most explicit match first."""
+        agents = (snap if snap is not None else self._snapshot()).get("agents") or []
+        by_id = {str(a.get("id")): a for a in agents}
+        match = _AGENT_ID_RE.search(text or "")
+        if match:
+            found = by_id.get(match.group(0).lower()) or by_id.get(
+                f"agent-{match.group(1).lower()}-{int(match.group(2))}")
+            return [found] if found else []
+        match = _ROLE_NUM_RE.search(text or "")
+        if match:
+            role = _ROLE_WORD.get(match.group(1).lower(), match.group(1).lower())
+            found = by_id.get(f"agent-{role}-{int(match.group(2))}")
+            return [found] if found else []
+        match = _WORKER_NUM_RE.search(text or "")
+        if match:
+            suffix = f"-{int(match.group(1))}"
+            # "工人 5" is only unambiguous when exactly one role has a #5.
+            return [a for a in agents if str(a.get("id", "")).endswith(suffix)]
+        return []
+
+    def _find_task(self, task_id: str | None):
+        if not task_id:
+            return None
+        try:
+            for project in self.app.projects.list():
+                for task in self.app.projects.task_list(project_id=project.id):
+                    if getattr(task, "id", None) == task_id:
+                        return task
+        except Exception:
+            return None
+        return None
+
+    def _project_name(self, project_id: str | None, snap: dict | None = None) -> str:
+        for card in (snap if snap is not None else self._snapshot()).get("projects") or []:
+            if card.get("id") == project_id:
+                return f"{card.get('name')}（`{project_id}`）"
+        return f"`{project_id}`" if project_id else "-"
+
+    def _agent_last_words(self, agent_id: str) -> str:
+        """The worker's latest chat reply, clipped to one readable line."""
+        store = getattr(self.app, "agent_chat", None)
+        if store is None:
+            return ""
+        try:
+            messages = store.history(agent_id, limit=8) or []
+        except Exception:
+            return ""
+        for message in reversed(messages):
+            if not isinstance(message, dict) or message.get("role") != "assistant":
+                continue
+            text = str(message.get("text") or "").strip()
+            if not text:
+                continue
+            text = re.sub(r"[*`#]+", "", text)
+            text = re.sub(r"\s+", " ", text).strip()
+            return _clip(text, 240)
+        return ""
+
+    def _agent_detail_text(self, text: str) -> str:
+        # One snapshot per render: app.snapshot() rebuilds every project card
+        # and tails events/chat, which is too expensive to repeat per line.
+        snap = self._snapshot()
+        candidates = self._agent_candidates(text, snap)
+        if len(candidates) > 1:
+            names = "、".join(f"`{a.get('id')}`" for a in candidates[:6])
+            return f"有多个在岗 Agent 对得上：{names}；要问哪一个？"
+        agent = candidates[0] if candidates else None
+        if not agent:
+            return self._unknown_agent_text(text, snap)
+        agent_id = str(agent.get("id"))
+        status = str(agent.get("status") or "")
+        heading = (f"**{agent.get('display_name') or agent.get('role') or agent_id}**"
+                   f"（`{agent_id}`）· {_STATUS_ZH.get(status, status or '?')}")
+        if agent.get("model"):
+            heading += f" · {agent.get('model')}"
+        lines = [heading]
+        task = self._find_task(agent.get("task_id"))
+        if task is not None:
+            lines.append(f"手上任务：`{task.id}`「{task.title}」"
+                         f"· {_TASK_STATUS_ZH.get(task.status, task.status)}"
+                         f" · 项目 {self._project_name(getattr(task, 'project_id', None), snap)}")
+        if agent.get("error"):
+            lines.append(f"结束原因：{str(agent.get('error'))[:160]}")
+        pending = [ap for ap in (snap.get("approvals") or [])
+                   if ap.get("principal") == agent_id]
+        if pending:
+            first = pending[0]
+            lines.append(f"卡口：{len(pending)} 件审批在等它"
+                         f"（`{first.get('id')}` · {first.get('capability')}"
+                         f" · {first.get('risk')}）")
+        recent = self._agent_last_words(agent_id)
+        if recent:
+            lines.append(f"它最近说：{recent}")
+        return "\n".join(lines)
+
+    def _unknown_agent_text(self, text: str, snap: dict | None = None) -> str:
+        agents = (snap if snap is not None else self._snapshot()).get("agents") or []
+        active = [a for a in agents
+                  if a.get("status") in ("working", "waiting", "blocked")]
+        match = (_AGENT_ID_RE.search(text or "") or _ROLE_NUM_RE.search(text or "")
+                 or _WORKER_NUM_RE.search(text or ""))
+        label = match.group(0) if match else (text or "").strip()[:40]
+        if not active:
+            return f"没找到 {label}；现在没有在岗 Agent。"
+        listing = "、".join(f"`{a.get('id')}`" for a in active[:8])
+        return f"没找到 {label}；现在在岗的 Agent：{listing}。"
+
+    def _task_detail_text(self, text: str) -> str:
+        match = _TASK_ID_RE.search(text or "")
+        task_id = f"t-{int(match.group(1))}" if match else ""
+        task = self._find_task(task_id)
+        if task is None:
+            return (f"没找到任务 `{task_id or text.strip()[:40]}`；"
+                    "可以说「项目列表」或「现在的进度怎么样」。")
+        lines = [f"`{task.id}`「{task.title}」"
+                 f"· {_TASK_STATUS_ZH.get(task.status, task.status)}"
+                 f" · 角色 {getattr(task, 'role', None) or '-'}"
+                 + (f" · 指派 {task.assignee}" if getattr(task, "assignee", None) else "")
+                 + f" · 项目 {self._project_name(getattr(task, 'project_id', None))}"]
+        if getattr(task, "error", None):
+            lines.append(f"错误：{str(task.error)[:200]}")
+        notes = getattr(task, "notes", None) or []
+        last_note = notes[-1] if isinstance(notes, list) and notes else None
+        note_text = (last_note.get("text") if isinstance(last_note, dict)
+                     else last_note)
+        if note_text:
+            lines.append(f"最近备注：{str(note_text)[:200]}")
+        artifacts = getattr(task, "artifacts", None) or []
+        if artifacts:
+            lines.append(f"产物 {len(artifacts)} 个")
+        return "\n".join(lines)
 
     async def _do_project_access(self, text: str) -> str:
         low = text.lower()
@@ -427,8 +653,12 @@ class ChatService:
                 done = counts.get("done", 0)
                 blocked = counts.get("blocked", 0)
                 todo = counts.get("todo", 0)
-                parts = [f"进度 {card.get('progress', 0)}%", f"进行中 {doing}",
-                         f"待审 {review}", f"完成 {done}"]
+                total_tasks = done + doing + review + blocked + todo
+                percent = f"进度 {card.get('progress', 0)}%"
+                if total_tasks:
+                    percent += f"（完成 {done}/{total_tasks}）"
+                parts = [percent, f"进行中 {doing}",
+                         f"待审 {review}"]
                 if blocked:
                     parts.append(f"阻塞 {blocked}")
                 if todo:
@@ -441,6 +671,11 @@ class ChatService:
                     titles = self._blocked_titles(card.get("id"))
                     stalled.append(f"{card.get('name')}："
                                    + ("、".join(titles[:3]) or "有任务"))
+            if any((c.get("counts") or {}).get(key) for c in active
+                   for key in ("doing", "review")):
+                lines.append("")
+                lines.append("（进度按加权计：待审 85%、进行中 45%、其余 0；"
+                             "括号里是完成任务数。）")
             if stalled and not moving:
                 lines.append("")
                 lines.append("⚠ 这些项目现在停着："
@@ -530,7 +765,7 @@ class ChatService:
 
     def _fallback_text(self, text: str) -> str:
         return ("我现在是离线模式（没有可用的模型端点），只能处理几类确定的指令："
-                "创建/接入项目、查看进度、处理审批。\n"
+                "创建/接入项目、查看进度、问某个工人或某个任务在做什么、处理审批。"
                 "这些之外的事我做不到，也不会假装做了。"
                 "想要更自由的理解与规划，先在设置里配置 OpenAI 兼容端点。")
 
@@ -594,6 +829,23 @@ class ChatService:
                 ],
             })
         units = snap.get("units") or []
+        # Active workers, with the last thing each one said: when the operator
+        # asks "它现在在做什么" the model needs that content, not just a status.
+        active_agents: list[dict] = []
+        for agent in (snap.get("agents") or []):
+            if agent.get("status") in ("done", "blocked", "failed", "dead"):
+                continue
+            item = {"id": agent.get("id"), "role": agent.get("role"),
+                    "display_name": agent.get("display_name"),
+                    "status": agent.get("status"),
+                    "model": agent.get("model"),
+                    "task_id": agent.get("task_id")}
+            recent = self._agent_last_words(str(agent.get("id")))
+            if recent:
+                item["recent"] = recent[:160]
+            active_agents.append(item)
+            if len(active_agents) >= 8:
+                break
         return {
             "now": _now_ms(),
             "projects": projects,
@@ -609,13 +861,17 @@ class ChatService:
                     for tier in ("system", "service", "worker")
                 },
             },
-            "agents": [
+            "agents": active_agents,
+            # Workers that are stopped (blocked/failed) are the ones operators
+            # ask about ("工人 5 怎么了"). They are out of ``agents``, so list a
+            # short raison d'être separately instead of losing them entirely.
+            "stalled_agents": [
                 {"id": agent.get("id"), "role": agent.get("role"),
-                 "status": agent.get("status"),
-                 "task_id": agent.get("task_id")}
+                 "status": agent.get("status"), "task_id": agent.get("task_id"),
+                 "error": str(agent.get("error") or "")[:120]}
                 for agent in (snap.get("agents") or [])
-                if agent.get("status") not in ("done", "blocked", "failed", "dead")
-            ][:12],
+                if agent.get("status") in ("blocked", "failed")
+            ][:8],
             "approvals": [
                 {"id": approval.get("id"),
                  "capability": approval.get("capability"),
@@ -644,7 +900,13 @@ class ChatService:
             "不要编造状态里没有的事实。若用户要求做某件事而你没有对应工具，"
             "直接说明做不到，并给出最接近的可执行选项。工具参数类型必须符合"
             "目录标注（例如 priority 是整数 0..3）；参数错误会被拒绝，"
-            "如实转述错误，不要用“操作完成”掩盖。\n\n"
+            "如实转述错误，不要用“操作完成”掩盖。\n"
+            "关于你自己过去做过什么：历史里以「操作失败：」「处理失败：」"
+            "「这个操作没做成：」「我这边出了点问题：」开头的内容是系统回显，"
+            "按真实结果对待，不要否认、也不要改口说成「我自己编的」；除此之外的"
+            "历史叙述都不能当证据，拿不准就说「我记不清」，不要补写自白。"
+            "系统状态数字只能来自本轮注入的实时状态或本轮工具返回，"
+            "不要复述历史消息里的旧数字。\n\n"
             + catalog_text()
             + "\n\n实时状态（JSON，只包含聊天需要的摘要）："
             + json.dumps(self._chat_context(snap), ensure_ascii=False)

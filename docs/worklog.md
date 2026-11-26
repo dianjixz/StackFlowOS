@@ -257,3 +257,35 @@
   t-18（brief 质量闸门：healthcheck 拦截备注/元数据/超长）。
 - 验证：新增 9 例回归测试；全量 1397 passed / 3 skipped / 680 subtests；重启 hub 后
   「现在的进度怎么样」返回「阻塞 1」+ 停摆告警 + 「失败/阻塞 7 个」。
+
+### 11:00–11:30 对话体验修复：对象级路由、自述护栏与进度口径（团队模式）
+- 现象（10:49–10:51 对话）：①「你现在觉的怎么样」被答成 p-3 仪表盘；②「现在看到有一个
+  coder 工人 5在工作，它在做什么」仍回同一张卡；③10:49 模型把 10:23 的
+  `操作失败：ValueError: invalid literal for int() with base 10: 'high'`（operator 层
+  真实回显）改口说成"我自己编的"，并把 10:36 已修好的 brief 复述成"还脏、带截断的 l"；
+  ④进度 67%→41% 被误读成倒退（实为 t-16/17/18 加入后加权分母变化）。
+- 根因：`ChatService._detect_intent` 关键字抢答（状态/进度/在做什么/怎么样）→ 模板卡，
+  `_looks_like_lookup` 只看长度 + 动作词黑名单，而"在做什么"本身就是关键字，所以点名工人
+  的短句被吞；status 无"系统对象"门槛，8 字的"你觉得怎么样"也命中；`_llm_reply` 没有
+  自述证据规则；状态卡只显示加权百分比、不显示分母。
+- 修复（`chat.py`）：自问句护栏前移到 create/attach 之前；新增 `agent_detail`/
+  `task_detail` 与 `_entity_ref`/`_agent_candidates`/`_agent_detail_text`/
+  `_task_detail_text`（身份、手上任务、最近一句话、卡口审批、结束原因）；`_DETAIL_CLUE_RE`
+  正向线索——点名对象还要"在问"才走详情卡，祈使句（"工人 5 汇报一下""把 t-18 的备注补一下"）
+  交模型；`_ROLE_IDS` 覆盖 architect/assistant 并由测试与 `ROLES` 对齐；量词排除
+  （"评审 2 条意见"不是 2 号评审）；状态卡改「进度 41%（完成 2/6）」+ 加权脚注；
+  `_chat_context` 注入在岗工人最近发言与 `stalled_agents`（含 error），使"它怎么了"有据可答；
+  `_llm_reply` 增加自述/数字规则（「操作失败：」「处理失败：」「这个操作没做成：」
+  「我这边出了点问题：」前缀算系统回显，其余历史不作证据）。
+- 修复（`roles.py`）：汇总员 brief 进度改为「完成 x/y（加权 p%）」并要求 p% 原样使用
+  `project.get` 的 progress；助手提示词自述规则收敛，消除"确认自己幻觉"与"否认系统回显"冲突。
+- 测试：`tests/test_chat_routing.py` +20 例（路由、渲染、architect、量词、祈使句、
+  stalled_agents、口径、无副作用）；全量 **1417 passed / 3 skipped / 697 subtests**。
+  verifier 用 HEAD 导出做回退对照，证明新用例在旧代码上会红（真钉住），并抓出 P0：
+  architect 角色漏配，点名即退回仪表盘。
+- 团队：lead 实现 chat.py；prompt-scribe 改 roles.py；test-scribe 写契约测试；
+  verifier 两轮只读对抗验收（第一轮 35 条探针，第二轮复验 P0/P1 与 7 条 P2）。
+- 运维：`systemctl --user restart stackflowos-hub.service` 加载新代码（systemd
+  Restart=always，`/healthz` 200）；重启后旧登录 cookie 失效，用 `stackflowos url` 重取。
+- 残余（不阻塞）：`_chat_context` 最坏约 2.1k 字符；offline/mock 下实体详情可用但开放式
+  追问仍兜底；新角色需同步 `_ROLE_IDS`（有测试钉住）；两条提示词仍是两份拷贝，改动要成对。
