@@ -231,3 +231,25 @@
 - 未修、已记录：单 hub 无选主/复制/分片、worker 同 uid 非容器、审批/插件同进程、JSON 无
   事务与不双写、无 OTel、跨主机 worker usage 桥、units drain 无在途计数。见
   `docs/known-limitations.md`。
+
+### 10:25–10:45 系统助手「变傻」两处缺陷修复；p-3 下达改造任务
+- 现象：10:23 对话里发「给StackFlowOS项目下达任务，改造它…」，系统助手回了状态卡；
+  下一句「？」报 `ValueError: invalid literal for int() with base 10: 'high'`。
+- 根因（可复现，不是模型能力问题）：
+  1) `ChatService._detect_intent` 只要消息出现「状态」就命中 status，长指令被吞；
+     该消息里恰好有「状态摘要」，于是完全绕过模型。
+  2) `OperatorTools._task_create` 裸 `int(args.get("priority"))`，模型传 "high"
+     直接抛 ValueError，chat 只能把异常原文回显。
+- 修复（cca6ef2）：
+  - 查询型 intent 只对「短且无动作词」的消息生效（`_looks_like_lookup`），其余交给模型；
+  - 状态卡补 blocked/todo、停摆告警、失败/阻塞 Agent 计数，「在推进」不再用于停摆项目；
+  - brief/goal 进提示词时按句读截断（不再切出孤零零的 "l"）；未映射工具结果的兜底
+    从「操作完成。」改成如实说明返回字段；
+  - priority 接受 low/normal/high/urgent 与数字串，非法值返回 BAD_REQUEST；
+  - aggregator 提示词改成四段 ≤400 字，禁止抄备注/事件原文与「来源：」类元数据。
+- 数据：p-3 brief 重写为四段 238 字；原文件备份在
+  `.stackflowos/tmp/projects.json.bak-20261126-103625`。
+- 任务：p-3 新增 t-16（对话状态卡显示上下文用量）、t-17（解阻塞 t-13、重跑 reviewer）、
+  t-18（brief 质量闸门：healthcheck 拦截备注/元数据/超长）。
+- 验证：新增 9 例回归测试；全量 1397 passed / 3 skipped / 680 subtests；重启 hub 后
+  「现在的进度怎么样」返回「阻塞 1」+ 停摆告警 + 「失败/阻塞 7 个」。
