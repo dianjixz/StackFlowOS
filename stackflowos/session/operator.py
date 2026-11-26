@@ -197,11 +197,56 @@ def catalog_text() -> str:
                  " confirm=request_id)"
                  "：放行/拒绝审批；也接受 approval.allow / approval.deny")
     lines.append("")
+    lines.append("task.create/task.update 的 priority 是 0..3（0 低、1 普通、2 高、"
+                 "3 紧急），也接受 low/normal/high/urgent 这类词。")
+    lines.append("")
     lines.append("高危操作必须带 confirm，且 confirm 必须来自用户明确给出的"
                  "路径/项目名/审批 id；缺失时工具会拒绝，不要自行猜测或补全。")
     lines.append("")
     lines.append("你是操作员代理：直接调用工具完成任务，不要请求审批、不要输出多个 JSON。")
     return "\n".join(lines)
+
+
+#: Words models use for severity; map them onto the task priority ladder.
+_PRIORITY_WORDS = {
+    "low": 0, "lowest": 0, "低": 0, "较低": 0,
+    "normal": 1, "medium": 1, "mid": 1, "中": 1, "普通": 1,
+    "high": 2, "高": 2, "较高": 2, "重要": 2,
+    "urgent": 3, "critical": 3, "紧急": 3, "最高": 3,
+}
+
+
+def _priority_arg(raw: Any) -> int:
+    """Coerce a task priority into the schema's 0..3 ladder.
+
+    The catalogue documents ``integer``, but models routinely emit "high" or
+    "medium"; a bare ``int("high")`` turns a recoverable argument slip into a
+    ValueError the chat can only echo back.  Known words map onto the ladder;
+    unknown values fail with the accepted set instead of a traceback.
+    """
+    if raw is None or raw == "":
+        return 0
+    if isinstance(raw, bool):
+        raise BadRequest("priority 不接受布尔值，请用 0..3 或 low/normal/high/urgent")
+    if isinstance(raw, int):
+        value = raw
+    elif isinstance(raw, float) and raw.is_integer():
+        value = int(raw)
+    elif isinstance(raw, str):
+        text = raw.strip().lower()
+        if text.isdigit():
+            value = int(text)
+        elif text in _PRIORITY_WORDS:
+            value = _PRIORITY_WORDS[text]
+        else:
+            raise BadRequest(
+                "priority 只能是 0..3，或 low/normal/high/urgent，"
+                f"收到 {raw!r}")
+    else:
+        raise BadRequest(f"priority 类型不合法：{type(raw).__name__}")
+    if not 0 <= value <= 3:
+        raise BadRequest(f"priority 必须在 0..3，收到 {value}")
+    return value
 
 
 def _redact_args(value: Any, *, depth: int = 0) -> Any:
@@ -552,7 +597,7 @@ class OperatorTools:
             str(args.get("title") or ""),
             str(args.get("description") or ""),
             role=args.get("role"),
-            priority=int(args.get("priority") or 0),
+            priority=_priority_arg(args.get("priority")),
             created_by="agent-assistant",
         )
         return task.to_dict()
@@ -561,6 +606,9 @@ class OperatorTools:
         patch = args.get("patch")
         if not isinstance(patch, dict):
             raise BadRequest("task.update requires patch object")
+        patch = dict(patch)
+        if "priority" in patch:
+            patch["priority"] = _priority_arg(patch.get("priority"))
         return self.app.projects.task_update(
             str(args.get("task_id") or ""), patch).to_dict()
 

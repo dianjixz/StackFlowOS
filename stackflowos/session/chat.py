@@ -34,6 +34,36 @@ from .operator import catalog_text
 
 MAX_HISTORY = 200
 
+#: Deterministic intents (status/projects/approvals/help) are *lookups*.  A
+#: long instruction can mention 状态/进度 in passing ("得靠读状态摘要…"), and
+#: routing it to a canned card silently drops the actual request.  Only short,
+#: action-free messages are treated as lookups; everything else goes to the
+#: model, whose prompt carries the live state.
+_LOOKUP_MAX_CHARS = 28
+_ACTION_HINT = re.compile(
+    r"(下达|派工|派个|创建|新建|建一?个|加一?个|添加|删除|删掉|移除|改成|"
+    r"改为|修改|修复|实现|改造|重写|重做|更新|配置|设置|启动|停止|终止|"
+    r"执行|跑一下|巡检|部署|提交|合并|回滚|升级|安装|"
+    r"\b(create|build|make|add|remove|delete|fix|refactor|update|configure|"
+    r"start|stop|run|deploy|install|upgrade)\b)")
+
+
+def _clip(text: str, limit: int) -> str:
+    """Trim prompt text at a sentence boundary instead of mid-word.
+
+    The old ``text[:600]`` slice cut the brief mid-token and produced the
+    dangling "l" the operator saw.  Prefer the last sentence punctuation inside
+    the window, falling back to a clean ellipsis.
+    """
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    window = text[:limit]
+    cut = max(window.rfind(ch) for ch in "。；！？\n")
+    if cut >= limit // 3:
+        return window[:cut + 1].rstrip() + "…"
+    return window.rstrip() + "…"
+
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
@@ -256,17 +286,29 @@ class ChatService:
                          r"(项目|游戏|工具|网站|系统|应用|服务|脚本|报告|调研)", low):
             return "create_project"
         if re.search(r"(状态|进度|在跑|在做什么|怎么样|如何了|summary|status|progress)", low):
-            return "status"
+            return "status" if self._looks_like_lookup(text) else "chat"
         if re.search(r"(项目列表|有哪些项目|projects)", low):
-            return "projects"
+            return "projects" if self._looks_like_lookup(text) else "chat"
         if re.search(r"(apr-[0-9a-f]+)", low) and re.search(
                 r"(拒绝|驳回|放行|批准|允许|deny|reject|approve|allow)", low):
             return "approval_action"
         if re.search(r"(审批|权限|pending|approval)", low):
-            return "approvals"
+            return "approvals" if self._looks_like_lookup(text) else "chat"
         if re.search(r"(帮助|能做什么|怎么用|help|介绍一下)", low):
-            return "help"
+            return "help" if self._looks_like_lookup(text) else "chat"
         return "chat"
+
+    def _looks_like_lookup(self, text: str) -> bool:
+        """True for short information requests, False for instructions.
+
+        A message that carries an action verb ("下达任务", "改造它") goes to the
+        model even if it also contains 状态/进度; a bare "现在的进度怎么样"
+        still gets the cheap deterministic answer.
+        """
+        compact = re.sub(r"[\s，。！？、,.!?;；:：\"'“”‘’（）()\[\]【】]+", "",
+                         text or "")
+        return (len(compact) <= _LOOKUP_MAX_CHARS
+                and not _ACTION_HINT.search(text or ""))
 
     async def _do_project_access(self, text: str) -> str:
         low = text.lower()
@@ -375,25 +417,60 @@ class ChatService:
         active = [p for p in projects if p.get("status") in ("active", "review", "degraded")]
         lines = []
         if active:
-            lines.append(f"当前有 **{len(active)}** 个项目在推进：")
+            lines.append(f"当前有 **{len(active)}** 个项目处于活跃状态：")
+            moving = False
+            stalled: list[str] = []
             for card in active[:5]:
                 counts = card.get("counts") or {}
                 doing = counts.get("doing", 0)
                 review = counts.get("review", 0)
                 done = counts.get("done", 0)
-                lines.append(
-                    f"- **{card.get('name')}** `{card.get('id')}` · 进度 {card.get('progress', 0)}%"
-                    f" · 进行中 {doing} / 待审 {review} / 完成 {done}")
+                blocked = counts.get("blocked", 0)
+                todo = counts.get("todo", 0)
+                parts = [f"进度 {card.get('progress', 0)}%", f"进行中 {doing}",
+                         f"待审 {review}", f"完成 {done}"]
+                if blocked:
+                    parts.append(f"阻塞 {blocked}")
+                if todo:
+                    parts.append(f"待办 {todo}")
+                lines.append(f"- **{card.get('name')}** `{card.get('id')}` · "
+                             + " / ".join(parts))
+                if doing or review:
+                    moving = True
+                if blocked and not doing and not review:
+                    titles = self._blocked_titles(card.get("id"))
+                    stalled.append(f"{card.get('name')}："
+                                   + ("、".join(titles[:3]) or "有任务"))
+            if stalled and not moving:
+                lines.append("")
+                lines.append("⚠ 这些项目现在停着："
+                             + "；".join(stalled)
+                             + "。没有进行中/待审任务，也没有在岗 Agent 在推进。")
+            elif not moving:
+                lines.append("")
+                lines.append("（没有进行中或待审的任务。）")
         else:
             lines.append("现在没有正在推进的项目。跟我说「创建一个项目：…」就能开工。")
         online_units = [u for u in units if u.get("status") == "online"]
         working = [a for a in agents if a.get("status") in ("working", "waiting")]
+        failed = [a for a in agents if a.get("status") in ("failed", "blocked")]
+        stuck = f"（失败/阻塞 {len(failed)} 个）" if failed else ""
         lines.append("")
-        lines.append(f"在线单元 **{len(online_units)}** 个，在岗 Agent **{len(working)}** 个，"
-                     f"待审批 **{len(approvals)}** 件。")
+        lines.append(f"在线单元 **{len(online_units)}** 个，在岗 Agent **{len(working)}** 个"
+                     f"{stuck}，待审批 **{len(approvals)}** 件。")
         if approvals:
             lines.append("有操作卡在审批口，切到「审批」就能放行或拒绝。")
         return "\n".join(lines)
+
+    def _blocked_titles(self, project_id: str | None) -> list[str]:
+        if not project_id:
+            return []
+        try:
+            tasks = self.app.projects.task_list(project_id=project_id,
+                                                status="blocked")
+        except Exception:
+            return []
+        return [str(getattr(task, "title", "") or "")[:40] for task in tasks]
 
     def _projects_text(self) -> str:
         snap = self.app.snapshot()
@@ -452,8 +529,10 @@ class ChatService:
         )
 
     def _fallback_text(self, text: str) -> str:
-        return ("我在。可以让我「创建一个项目：…」，或者问「现在的进度怎么样」。\n"
-                "（当前模型为离线模式；在设置里配置 OpenAI 兼容端点后，我会用模型来理解和规划。）")
+        return ("我现在是离线模式（没有可用的模型端点），只能处理几类确定的指令："
+                "创建/接入项目、查看进度、处理审批。\n"
+                "这些之外的事我做不到，也不会假装做了。"
+                "想要更自由的理解与规划，先在设置里配置 OpenAI 兼容端点。")
 
     def _prompt_history(self, *, limit: int = 16,
                         char_budget: int = 9000) -> list[dict]:
@@ -495,8 +574,8 @@ class ChatService:
                 "id": project_id,
                 "name": card.get("name"),
                 "status": card.get("status"),
-                "goal": str(card.get("goal") or "")[:400],
-                "brief": str(card.get("brief") or "")[:600],
+                "goal": _clip(str(card.get("goal") or ""), 400),
+                "brief": _clip(str(card.get("brief") or ""), 600),
                 "progress": card.get("progress"),
                 "counts": card.get("counts") or {},
                 "current_task": card.get("current_task"),
@@ -563,7 +642,9 @@ class ChatService:
             '{"tool":"工具名","args":{...}}。不要请求审批、不要输出多个 JSON、'
             "不要编造工具名。不需要操作时直接用中文回答，简洁、具体，"
             "不要编造状态里没有的事实。若用户要求做某件事而你没有对应工具，"
-            "直接说明做不到，并给出最接近的可执行选项。\n\n"
+            "直接说明做不到，并给出最接近的可执行选项。工具参数类型必须符合"
+            "目录标注（例如 priority 是整数 0..3）；参数错误会被拒绝，"
+            "如实转述错误，不要用“操作完成”掩盖。\n\n"
             + catalog_text()
             + "\n\n实时状态（JSON，只包含聊天需要的摘要）："
             + json.dumps(self._chat_context(snap), ensure_ascii=False)
@@ -628,8 +709,68 @@ class ChatService:
             return data.get("summary") or "已刷新系统状态。"
         if tool in ("config.set", "rule.create", "rule.delete", "rule.update"):
             return "配置已更新（已热加载）。"
-        if tool in ("task.update", "task.note", "task.create"):
+        if tool == "task.create":
+            return (f"任务 `{data.get('id') or ''}` 已创建："
+                    f"{data.get('title') or ''}（{data.get('status') or 'todo'}）。")
+        if tool in ("task.update", "task.note"):
             return f"任务 `{data.get('id') or ''}` 已更新。"
+        if tool == "task.check":
+            return f"任务 `{data.get('id') or ''}` 的验收项已更新。"
+        if tool == "task.list":
+            tasks = data.get("tasks") or []
+            if not tasks:
+                return "看板是空的，没有任务。"
+            return f"共 {len(tasks)} 个任务：" + "、".join(
+                f"{t.get('title')}[{t.get('status')}]" for t in tasks[:20])
+        if tool == "project.get":
+            return (f"项目 **{data.get('name') or data.get('id')}**"
+                    f"（`{data.get('id')}`）· {data.get('status')}"
+                    f" · 进度 {data.get('progress', 0)}%")
+        if tool == "project.update":
+            return f"项目 **{data.get('name') or data.get('id') or ''}** 已更新。"
+        if tool == "memory.get":
+            value = data.get("value")
+            if value in (None, "", {}, []):
+                return "这条记忆是空的（没有写过，或已删除）。"
+            return "记忆内容：" + json.dumps(value, ensure_ascii=False)[:600]
+        if tool == "memory.set":
+            return f"已写入项目记忆 `{data.get('key') or ''}`。"
+        if tool == "event.query":
+            return f"查到 {len(data.get('events') or [])} 条事件。"
+        if tool == "autonomy.status":
+            dispatches = data.get("dispatches") or []
+            findings = data.get("findings") or []
+            return (f"自治：{'开启' if data.get('enabled') else '关闭'}"
+                    f" · 最近巡检 {len(findings)} 条发现"
+                    f" · 已记录派工 {len(dispatches)} 次。")
+        if tool == "autonomy.patrol":
+            report = data.get("report") if isinstance(data.get("report"), dict) else data
+            findings = report.get("findings") or []
+            dispatched = report.get("dispatched") or report.get("dispatches") or []
+            return (f"已巡检：{len(findings)} 条发现"
+                    f"，派工 {len(dispatched)} 个。")
+        if tool == "autonomy.configure":
+            return "自治策略已更新（已热加载）。"
+        if tool == "config.get":
+            llm = data.get("llm") or {}
+            return (f"当前模型：{llm.get('provider') or '未配置'}"
+                    f"/{llm.get('model') or '-'}。")
+        if tool == "lease.list":
+            return f"活跃租约 {len(data.get('leases') or [])} 个。"
+        if tool == "agent.list":
+            agents = data.get("agents") or []
+            return f"Agent {len(agents)} 个：" + "、".join(
+                f"{a.get('role')}[{a.get('status')}]" for a in agents[:20])
+        if tool == "unit.list":
+            return f"在线单元 {len(data.get('units') or [])} 个。"
+        if tool == "rule.list":
+            return f"规则 {len(data.get('rules') or [])} 条。"
+        if tool == "llm.test":
+            ok = bool(data.get("ok", True))
+            return (f"模型连接{'正常' if ok else '异常'}："
+                    f"{data.get('provider') or '?'}/{data.get('model') or '?'}")
+        if tool == "approval.list":
+            return f"审批 {len(data.get('approvals') or [])} 条。"
         if tool == "project.files":
             entries = data.get("entries") or []
             names = [f"{item.get('name')}{'/' if item.get('type') == 'dir' else ''}"
@@ -648,11 +789,12 @@ class ChatService:
                 return "现在没有项目。"
             return "项目：" + "、".join(
                 f"{p.get('name')}(`{p.get('id')}`)" for p in projects[:20])
-        if tool == "task.list":
-            tasks = data.get("tasks") or []
-            return f"共 {len(tasks)} 个任务：" + "、".join(
-                f"{t.get('title')}[{t.get('status')}]" for t in tasks[:20])
-        return "操作完成。"
+        # Honest fallback: the tool did run (``result.ok`` is true), but this
+        # layer has no tailored sentence for it.  Say exactly that instead of
+        # the old blanket "操作完成", which read as a fake success claim.
+        fields = "、".join(list(data)[:6]) if isinstance(data, dict) else ""
+        return (f"已执行 `{tool}`，返回字段：{fields or '（无）'}；"
+                "没有更具体的摘要。")
 
 
 def _parse_action(raw: str) -> dict | None:
