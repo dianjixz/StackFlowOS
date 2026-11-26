@@ -247,8 +247,12 @@
     从「操作完成。」改成如实说明返回字段；
   - priority 接受 low/normal/high/urgent 与数字串，非法值返回 BAD_REQUEST；
   - aggregator 提示词改成四段 ≤400 字，禁止抄备注/事件原文与「来源：」类元数据。
-- 数据：p-3 brief 重写为四段 238 字；原文件备份在
-  `.stackflowos/tmp/projects.json.bak-20261126-103625`。
+- 数据：p-3 brief 通过 `PATCH /api/projects/p-3` 重写为四段 244 字（运行中的
+  hub 以内存为准，直接改 projects.json 会被覆盖；改前备份在
+  `.stackflowos/tmp/projects.json.bak-20261126-103625`）。
+- 运维事实：hub 由 systemd user unit `stackflowos-hub.service` 托管（Restart=always），
+  `kill` 后 3 秒内自动重启；手动再拉一个会因 `hub.lock` 失败（本次已发生，无副作用）。
+  登录用 `stackflowos url` 重新取一次性 URL（cookie 按进程签名，重启后旧 cookie 失效）。
 - 任务：p-3 新增 t-16（对话状态卡显示上下文用量）、t-17（解阻塞 t-13、重跑 reviewer）、
   t-18（brief 质量闸门：healthcheck 拦截备注/元数据/超长）。
 - 验证：新增 9 例回归测试；全量 1397 passed / 3 skipped / 680 subtests；重启 hub 后
