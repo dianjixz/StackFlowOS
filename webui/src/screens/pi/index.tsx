@@ -430,7 +430,7 @@ function PiSessionView({ projectId }: { projectId: string }): ReactNode {
         <LayoutContent padding={0} isScrollable={false}>
           <VStack gap={0} width="100%" height="100%">
             <StackItem size="fill">
-              <ChatLayout density="balanced" composer={composer}>
+              <ChatLayout className="sfo-chat-fill" density="balanced" composer={composer}>
                 {log}
               </ChatLayout>
             </StackItem>
