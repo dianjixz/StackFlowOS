@@ -10,6 +10,7 @@ import {
   BoltIcon,
   ChatBubbleLeftRightIcon,
   Cog6ToothIcon,
+  CommandLineIcon,
   CpuChipIcon,
   FolderIcon,
   ShieldCheckIcon,
@@ -53,6 +54,13 @@ export const SCREENS: Record<AppKey, ScreenDef> = {
     Icon: UserGroupIcon,
     Component: lazy(() => import('../screens/agents')),
   },
+  pi: {
+    key: 'pi',
+    labelKey: 'nav.pi',
+    descriptionKey: 'app.sub.pi',
+    Icon: CommandLineIcon,
+    Component: lazy(() => import('../screens/pi')),
+  },
   units: {
     key: 'units',
     labelKey: 'nav.units',
@@ -90,6 +98,6 @@ export const SCREENS: Record<AppKey, ScreenDef> = {
   },
 };
 
-export const WORKSPACE_APPS: AppKey[] = ['home', 'projects', 'agents'];
+export const WORKSPACE_APPS: AppKey[] = ['home', 'projects', 'agents', 'pi'];
 export const PLATFORM_APPS: AppKey[] = ['units', 'approvals', 'events', 'autonomy'];
 export const SYSTEM_APPS: AppKey[] = ['settings'];

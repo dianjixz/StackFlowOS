@@ -113,10 +113,28 @@ pi 返回 `success:false` 的命令映射为 400，进程不可用映射为 503�
 scripts/test-report.sh tests/test_pi_agent.py
 ```
 
-## 8. 后续
+## 8. 界面（Phase 2，已落地）
 
-1. **Phase 2（界面）**：`webui/src/screens/pi/` 新屏 + `i18n/keys/pi.ts` + `manifest/router`；
-   复用 `useAgentChat` 的"SSE 增量 + 定期对账"模式；工具卡片、思考块、模型切换、扩展弹窗。
-2. **Phase 3（审批桥 + 计费）**：pi 扩展拦截 `tool_call` → hub `approval.request`（姿态 B）；
+`#/pi` 是项目选择页，`#/pi/<project>` 是一个项目的 pi 会话；导航放在「工作区」组里。
+
+| 文件 | 职责 |
+|---|---|
+| `webui/src/screens/pi/index.tsx` | 页面骨架：header（模型/压缩/刷新/结束进程）、对话流、右侧现场面板 |
+| `webui/src/screens/pi/usePiSession.ts` | 会话状态：`get_state`/`get_messages` 回填 + 折叠 `pi.*` 事件 + `pi.settled` 对账 |
+| `webui/src/screens/pi/types.ts` | `AgentMessage` → 视图模型（text/thinking/toolResult 合并）、draft 折叠、模型列表归一化 |
+| `webui/src/screens/pi/ToolCards.tsx` | `ChatToolCalls` 摘要 + 审计面板的最近工具列表 |
+| `webui/src/screens/pi/UiRequestCard.tsx` | `confirm/select/input/editor` 交互卡，回 `/api/pi/ui/respond` |
+| `webui/src/i18n/keys/pi.ts` | zh/en 双份字典 |
+
+- 打开页面即 `get_state`（会拉起进程）；`pi.enabled=false` 时后端 409，页面显示「pi 未启用」。
+- viewer 身份隐藏输入框（后端写路由同时 403，双保险）。
+- 流式：`pi.delta` / `pi.thinking.delta` 只进 draft（ephemeral 事件），`pi.settled` 后用
+  `get_messages` 覆盖，断线重连也不会丢消息。
+- 工具卡片：`pi.tool.start/delta/end` 按 `tool_call_id` 合并成一张卡，状态/输出/耗时可见。
+- 构建：`webui && npm run typecheck && npm run build:assets`（产物进 `stackflowos/webassets`，运行时不需 Node）。
+
+## 9. 后续
+
+1. **Phase 3（审批桥 + 计费）**：pi 扩展拦截 `tool_call` → hub `approval.request`（姿态 B）；
    `get_session_stats` 的 token/成本回写 `ai/telemetry.py`；归档项目时杀进程。
-3. 部署：`doctor` 增加 "pi 未安装 → 该屏隐藏"；`pi.enabled` 默认关闭，不影响无 Node 的最小安装。
+2. 部署：`doctor` 增加 "pi 未安装 → 该屏隐藏"；`pi.enabled` 默认关闭，不影响无 Node 的最小安装。

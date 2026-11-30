@@ -6,6 +6,8 @@
  * `#/projects/p-1`     one project
  * `#/agents`           roster
  * `#/agents/<id>`      one agent's conversation (legacy `#agent/<id>` works)
+ * `#/pi`               pi agent project picker
+ * `#/pi/<project>`     pi agent session in one project workspace
  * `#/units`, `#/approvals`, `#/events`, `#/autonomy`, `#/settings`
  *
  * A screen may carry a query string (`#/events?type=approval`), parsed into
@@ -18,6 +20,7 @@ export const APP_KEYS = [
   'home',
   'projects',
   'agents',
+  'pi',
   'units',
   'approvals',
   'events',
