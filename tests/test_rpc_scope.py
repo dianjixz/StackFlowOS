@@ -174,6 +174,32 @@ class RpcScopeTests(unittest.IsolatedAsyncioTestCase):
                          {self.pa.id})
         await self._assert_denied(worker, "task.list", {"project_id": self.pb.id})
 
+    async def test_project_name_is_accepted_as_its_own_id(self):
+        """A model that copies ``project.name`` must not be locked out.
+
+        ``project_id: "Alpha"`` (the name of the caller's own project) used to
+        be a hard ``Denied``; the worker then retried the identical call and
+        the whole run was blocked by a naming mix-up.  Names resolve to the
+        caller's own project, other projects stay denied, and the denial now
+        names the caller's real scope so the model can correct itself.
+        """
+        worker = self._worker()
+        named = await self._call(worker, "task.list", {"project_id": "Alpha"})
+        self.assertEqual({task["project_id"] for task in named["tasks"]},
+                         {self.pa.id})
+        # Case-insensitive and padded spellings resolve too.
+        padded = await self._call(worker, "task.list",
+                                  {"project_id": "  alpha "})
+        self.assertEqual({task["project_id"] for task in padded["tasks"]},
+                         {self.pa.id})
+        # Another project's *name* is still a 403, and says what is allowed.
+        with self.assertRaises(Denied) as caught:
+            await self._call(worker, "task.list", {"project_id": "Beta"})
+        self.assertIn(self.pa.id, str(caught.exception))
+        # A name that matches no project is denied as before.
+        await self._assert_denied(worker, "task.list",
+                                  {"project_id": "Gamma"})
+
     async def test_task_create_is_lead_only_and_project_is_forced(self):
         await self._assert_denied(
             self._worker(), "task.create",

@@ -13,6 +13,7 @@ gateways with weak function-calling support keep working.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from ..errors import BadRequest, SfoError, Unavailable
@@ -150,6 +151,35 @@ def _board_line(view: Any) -> str:
     return "\n".join(rows)
 
 
+def _workspace_listing(workspace: Any, limit: int = 28) -> list[str]:
+    """Top-level workspace entries, for the opening state of a run.
+
+    Without this the model has to spend steps on ``fs.list``/``ls`` just to
+    learn what the project even contains, which is how runs reached
+    ``max_steps`` with no artifact written.  Hidden entries are skipped and
+    the list is capped so the prompt stays small.
+    """
+    if not workspace:
+        return []
+    root = Path(str(workspace))
+    try:
+        entries = sorted(root.iterdir(),
+                         key=lambda item: (not item.is_dir(),
+                                           item.name.lower()))
+    except OSError:
+        return []
+    names: list[str] = []
+    for entry in entries[:limit]:
+        if entry.name.startswith("."):
+            continue
+        try:
+            suffix = "/" if entry.is_dir() else ""
+        except OSError:
+            suffix = ""
+        names.append(entry.name + suffix)
+    return names
+
+
 def _compact_state(view: Any) -> str:
     """Serialise just enough state for an LLM to choose an action."""
     agent = getattr(view, "agent", None)
@@ -187,6 +217,7 @@ def _compact_state(view: Any) -> str:
             for event in events[-6:] if isinstance(event, dict)
         ],
         "workspace": getattr(view, "workspace", ""),
+        "workspace_files": _workspace_listing(getattr(view, "workspace", "")),
         "memory": {},
         "step": getattr(view, "step", 0),
         "last_tool_results": [],
@@ -338,7 +369,18 @@ class LLMBrain:
         if error:
             payload["error"] = _compact(str(error), 800)
             if str(error).startswith("DENIED"):
-                payload["hint"] = "该操作被人工/策略拒绝，请换一种方式或 finish(blocked)。"
+                # Retrying an approval that already timed out only burns
+                # another full ttl (``security.approval_ttl_s``, 300s default)
+                # and then fails identically, so name the situation and the
+                # two ways out instead of the generic "try something else".
+                if "(expired)" in str(error):
+                    payload["hint"] = (
+                        "审批已超时（无人放行），同一条命令重试只会再次超时。"
+                        "请改用无需审批的命令/工具，或 finish(blocked) 说明需要什么权限。")
+                else:
+                    payload["hint"] = (
+                        "该操作被人工/策略拒绝。请换一种方式或 finish(blocked)；"
+                        "不要重复同一个调用。")
         data = getattr(result, "data", None)
         if data:
             payload["data"] = _clip_value(data, RESULT_STR_LIMIT)

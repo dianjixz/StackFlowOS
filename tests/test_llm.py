@@ -284,6 +284,30 @@ class LLMBrainTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(action.finish["status"], "failed")
         self.assertIn("未知工具", action.finish["summary"])
 
+    async def test_opening_state_lists_the_workspace(self) -> None:
+        """The first prompt names the workspace entries.
+
+        Runs used to spend several steps on ``fs.list``/``ls`` before knowing
+        what the project contained, which is how agents hit ``max_steps`` with
+        no artifact written.
+        """
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "stackflowos").mkdir()
+            Path(tmp, "README.md").write_text("x", encoding="utf-8")
+            Path(tmp, ".git").mkdir()
+            view = self._view()
+            view.workspace = tmp
+            provider = ScriptedProvider(['{"finish": {"summary": "ok"}}'])
+            await LLMBrain(provider, "coder").next_action(view)
+            opening = provider.calls[0][0][1]["content"]
+            self.assertIn("workspace_files", opening)
+            self.assertIn("stackflowos/", opening)
+            self.assertIn("README.md", opening)
+            self.assertNotIn(".git", opening)
+
     async def test_history_carries_tool_results_between_steps(self) -> None:
         provider = ScriptedProvider([
             '{"tool": "fs.list", "args": {"path": "."}}',

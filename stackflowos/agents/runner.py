@@ -30,7 +30,7 @@ from .workspace_git import GitError, WorkspaceGit
 #: Loop guards: give up instead of burning steps on a hopeless agent.
 MAX_FAIL_STREAK = 6
 MAX_REPEAT_FAILURES = 3
-MAX_REPEAT_DENIED = 2
+MAX_REPEAT_DENIED = 3
 
 #: Terminal run statuses returned to the worker glue.
 TERMINAL_RUN_STATUSES = ("done", "failed", "blocked", "killed", "paused")
@@ -231,9 +231,12 @@ class AgentRunner:
                 await self._observe(action, result)
                 stuck = self._track_failure(action, result)
                 if stuck:
-                    code = ("TOOL_DENIED"
-                            if str(result.error or "").startswith("DENIED")
-                            else "TOOL_LOOP")
+                    if "(expired)" in str(result.error or ""):
+                        code = "APPROVAL_EXPIRED"
+                    elif str(result.error or "").startswith("DENIED"):
+                        code = "TOOL_DENIED"
+                    else:
+                        code = "TOOL_LOOP"
                     return await self._finish(stuck, "blocked", self._steps,
                                               reason_code=code)
                 if action.say:
@@ -467,6 +470,12 @@ class AgentRunner:
         else:
             self._repeat_key, self._repeat_count = key, 1
         denied = str(result.error or "").startswith("DENIED")
+        if denied and "(expired)" in str(result.error or "") \
+                and self._repeat_count >= 2:
+            # An approval that timed out will time out again after another
+            # full ``approval_ttl_s``; retrying it only burns the task budget.
+            return (f"审批超时（无人放行），已重试 {self._repeat_count} 次："
+                    f"{result.error}")
         if denied and self._repeat_count >= MAX_REPEAT_DENIED:
             return (f"工具 {action.tool} 被拒绝 {self._repeat_count} 次，停止重试："
                     f"{result.error}")

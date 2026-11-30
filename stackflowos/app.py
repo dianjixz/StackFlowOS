@@ -845,13 +845,49 @@ class App:
             raise Denied(f"{principal.id} has no project scope")
         return str(project_id)
 
+    def _resolve_project_ref(self, ref: str) -> str:
+        """Map a project id *or* a unique project name to its id.
+
+        Models copy ``project.name`` into tools whose schema says
+        ``project_id`` (the agent state blob shows both fields).  Comparing the
+        raw string denied a harmless slip and the run died with
+        ``DENIED: <id> may not access project 'StackFlowOS'`` -- every retry of
+        the same call failed the same way, so a whole task was blocked by a
+        naming mix-up.  Resolve names case-insensitively, and only when
+        unambiguous; anything else is returned unchanged so the caller still
+        denies it.
+        """
+        value = str(ref or "").strip()
+        if not value:
+            return value
+        try:
+            return str(self.projects.get(value).id)
+        except SfoError:
+            pass
+        wanted = value.lower()
+        try:
+            candidates = self.projects.list()
+        except SfoError:
+            return value
+        hits = [str(project.id) for project in candidates
+                if str(getattr(project, "name", "") or "").strip().lower()
+                == wanted]
+        return hits[0] if len(hits) == 1 else value
+
     def _force_own_project(self, principal: Principal, data: dict) -> dict:
-        """Force ``data['project_id']`` to the unit's project (403 on another)."""
+        """Force ``data['project_id']`` to the unit's project (403 on another).
+
+        A request naming the unit's *own* project by name (or by an alias that
+        resolves to it) is accepted and rewritten to the canonical id, so the
+        handler below only ever sees one spelling.
+        """
         own = self._require_own_project(principal)
         requested = data.get("project_id")
         if requested is not None and str(requested) != own:
-            raise Denied(
-                f"{principal.id} may not access project {requested!r}")
+            if self._resolve_project_ref(str(requested)) != own:
+                raise Denied(
+                    f"{principal.id} may not access project {requested!r}; "
+                    f"its scope is {own!r}")
         data["project_id"] = own
         return data
 
@@ -941,7 +977,9 @@ class App:
                 raise Denied(
                     f"{principal.id} may not register agent {claimed!r}")
             requested = data.get("project_id")
-            if requested is not None and str(requested) != str(principal.project_id):
+            if requested is not None and (
+                    self._resolve_project_ref(str(requested))
+                    != str(principal.project_id)):
                 raise Denied(
                     f"{principal.id} may not register an agent in project "
                     f"{requested!r}")
@@ -964,7 +1002,9 @@ class App:
             patch = data.get("patch")
             if isinstance(patch, dict):
                 requested = patch.get("project_id")
-                if requested is not None and str(requested) != str(principal.project_id):
+                if requested is not None and (
+                        self._resolve_project_ref(str(requested))
+                        != str(principal.project_id)):
                     raise Denied(
                         f"{principal.id} may not move its agent to project "
                         f"{requested!r}")
