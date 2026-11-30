@@ -20,20 +20,33 @@ hub (Python)                                     pi 子进程 (Node)
   PiRuntime ── spawn ──────────────────────────▶ pi --mode rpc
    │  cwd        = 项目 workspace                  │
    │  --session-dir = <state>/pi/<project_id>      │
+   │  --session  = 该目录下最新的 .jsonl（有则续接）│
    │  stdin/stdout = JSONL（按 LF 切，不用 readline）│
    │  stderr       = 诊断日志，绝不当协议解析         │
    └─ on_record(project_id, record) ──▶ EventLog
 ```
 
 - **一个项目一个进程**，`acquire()` 惰性拉起；`max_processes` 满时淘汰最久未用的。
+- **会话续接**：每次 spawn 都带上 `--session <会话目录里最新的 .jsonl>`。
+  `--session-dir` 只决定**存到哪**，不负责续上——不带 `--session` 的新进程会开一个空会话，
+  于是进程被回收/淘汰/崩溃/hub 重启后，屏幕看起来就是「刷新一下历史没了」。
+  有了续接，进程表只是缓存，`.jsonl` 才是对话的真相源。
+  最新的会话文件打不开时（被删、损坏、cwd 已变）记一条 warning 并以新会话兜底，
+  不让一个坏文件把整个项目的屏幕顶死。
 - **就绪判定**：spawn 后立刻发 `get_state` 当握手，超时即杀掉并报 `Unavailable`。
 - **命令相关性**：`id` 由 runtime 生成，调用方传入的 `id` 会被丢弃。
 - **超时**：`command_timeout_s`，超时抛 `Timeout`（HTTP 504）。
 - **回压**：写 stdin 后 `await drain()`。
-- **空闲回收**：`session_ttl_s`（0 = 不回收），30s 一轮扫描。
+- **空闲回收**：`session_ttl_s`（0 = 不回收），30s 一轮扫描；回合进行中（`busy`，
+  发过 `prompt` 且还没收到 `agent_settled`）不回收；任何协议记录都会刷新 `last_used`，
+  所以长工具调用里的静默不会把它算成空闲。
 - **退出**：关 stdin = 有序退出；`stop()` 优雅等待，超时 kill。
 - **分帧**：只按 `\n` 切分并剥掉可选的 `\r`；U+2028/U+2029 在 JSON 字符串里合法，
   Node 的 `readline` 会误切，所以不用它。
+- **已知边界**：硬杀 hub（SIGKILL）不会给子进程收尾（子进程在独立 session 里），
+  留下的孤儿仍写着同一份 `.jsonl`，新 hub 续接该文件时两者可能同时追加。
+  systemd 的 SIGTERM 走 `stop_all()`，不存在这个问题；真的硬杀之后请手动
+  `pkill -f "pi --mode rpc"`（或 `POST /api/pi/stop`）再继续。
 
 ## 3. 配置（`config.json` 的 `pi` 段）
 

@@ -8,15 +8,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from stackflowos.app import App
 from stackflowos.config import Config, ConfigError, default_root
+from stackflowos.errors import Unavailable
+from stackflowos.pi_agent.runtime import PiProcess
+from stackflowos.projects.onboarding import workspace_path
 from stackflowos.web.api import WebAPI
 
 REPO = default_root()
@@ -27,6 +32,7 @@ REPO = default_root()
 #: and one containing raw U+2028 to exercise LF-only framing.
 FAKE_PI = r'''
 import json
+import os
 import sys
 
 
@@ -220,6 +226,8 @@ class PiAgentTests(unittest.IsolatedAsyncioTestCase):
         await self._prompt()
         self.assertTrue(await _wait_for(
             lambda: self.runtime.get(self.project.id) is not None))
+        # Let the turn settle first: a child with a prompt in flight is exempt.
+        self.assertTrue(await _wait_for(lambda: self._events("pi.settled")))
         reaped = await self.runtime.reap_idle(now=time.time() + 10_000)
         self.assertIn(self.project.id, reaped)
         self.assertIsNone(self.runtime.get(self.project.id))
@@ -245,6 +253,82 @@ class PiAgentTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ConfigError):
             Config.load(root=self.tmp, state_dir=self.tmp).apply(
                 {"pi": {"max_processes": 0}})
+
+    # -- session continuity -----------------------------------------------
+    async def test_respawn_reopens_the_latest_session(self) -> None:
+        """A new child must reopen the newest session, not start an empty one.
+
+        ``--session-dir`` only moves the storage: without ``--session`` a
+        reaped/evicted child comes back with an empty thread, which is the
+        "refresh and the history is gone" report.
+        """
+        session_dir = self.runtime._session_dir(self.project.id)
+        session_dir.mkdir(parents=True, exist_ok=True)
+        older = session_dir / "2026-11-01T00-00-00-000Z_old.jsonl"
+        older.write_text('{"type": "session"}\n', encoding="utf-8")
+        newer = session_dir / "2026-11-02T00-00-00-000Z_new.jsonl"
+        newer.write_text('{"type": "session"}\n', encoding="utf-8")
+        empty = session_dir / "2026-11-03T00-00-00-000Z_empty.jsonl"
+        empty.write_text("", encoding="utf-8")
+        os.utime(older, (1_000, 1_000))
+        os.utime(newer, (2_000, 2_000))
+        os.utime(empty, (3_000, 3_000))
+
+        process = await self.runtime.acquire(
+            self.project.id, workspace_path(self.project))
+        self.assertEqual(process.resumed_from, newer)
+        self.assertIn("--session", process.command)
+        self.assertEqual(process.command[process.command.index("--session") + 1],
+                         str(newer))
+        self.assertEqual(process.status()["resumed_from"], str(newer))
+
+    async def test_first_spawn_asks_for_no_session(self) -> None:
+        process = await self.runtime.acquire(
+            self.project.id, workspace_path(self.project))
+        self.assertIsNone(process.resumed_from)
+        self.assertNotIn("--session", process.command)
+
+    async def test_a_bad_session_file_falls_back_to_a_fresh_one(self) -> None:
+        session_dir = self.runtime._session_dir(self.project.id)
+        session_dir.mkdir(parents=True, exist_ok=True)
+        (session_dir / "broken.jsonl").write_text("not json\n",
+                                                   encoding="utf-8")
+        original = PiProcess.start
+        seen: list[Path | None] = []
+
+        async def flaky(process: PiProcess, *, timeout: float) -> None:
+            seen.append(process.resumed_from)
+            if process.resumed_from is not None:
+                raise Unavailable("cannot open session")
+            await original(process, timeout=timeout)
+
+        with mock.patch.object(PiProcess, "start", flaky):
+            process = await self.runtime.acquire(
+                self.project.id, workspace_path(self.project))
+
+        self.assertEqual(len(seen), 2)
+        self.assertIsNone(seen[-1])
+        self.assertIsNone(process.resumed_from)
+        self.assertTrue(process.alive)
+
+    async def test_running_turn_is_not_reaped(self) -> None:
+        process = await self.runtime.acquire(
+            self.project.id, workspace_path(self.project))
+        process.busy = True
+        process.last_used = time.time() - 10_000.0
+        self.assertEqual(await self.runtime.reap_idle(now=time.time()), [])
+        self.assertIs(self.runtime.get(self.project.id), process)
+
+        process.busy = False
+        self.assertEqual(await self.runtime.reap_idle(now=time.time()),
+                         [self.project.id])
+
+    async def test_prompt_clears_busy_when_the_turn_settles(self) -> None:
+        await self._prompt()
+        self.assertTrue(await _wait_for(lambda: self._events("pi.settled")))
+        process = self.runtime.get(self.project.id)
+        self.assertIsNotNone(process)
+        self.assertTrue(await _wait_for(lambda: not process.busy))
 
 
 if __name__ == "__main__":

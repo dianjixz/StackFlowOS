@@ -8,7 +8,8 @@ about HTTP or events; it owns exactly four things:
   also breaks on U+2028/U+2029, which are legal inside JSON strings),
 * correlating commands with their ``response`` record by ``id``,
 * lifecycle: readiness handshake, command timeouts, graceful stdin-EOF
-  shutdown, crash detection and idle reaping.
+  shutdown, crash detection, idle reaping, and session resume (a respawn
+  reopens the newest ``.jsonl`` in the project's session dir).
 
 Posture A (operator-owned terminal): the pi process runs its own tools.  SFO
 audits every tool execution (see :mod:`stackflowos.pi_agent.bridge`) but does
@@ -54,7 +55,8 @@ class PiProcess:
 
     def __init__(self, project_id: str, command: list[str], cwd: Path,
                  env: dict[str, str], on_record: RecordHandler, *,
-                 logger: Any | None = None) -> None:
+                 logger: Any | None = None,
+                 resumed_from: Path | None = None) -> None:
         self.project_id = str(project_id)
         self.command = [str(item) for item in command]
         self.cwd = Path(cwd)
@@ -66,6 +68,10 @@ class PiProcess:
         self.last_used = time.time()
         self.exit_code: int | None = None
         self.stderr: list[str] = []
+        #: Session file this child reopened (``None`` = brand-new session).
+        self.resumed_from = Path(resumed_from) if resumed_from else None
+        #: A prompt is in flight (set on send, cleared on ``agent_settled``).
+        self.busy = False
         self._proc: asyncio.subprocess.Process | None = None
         self._pending: dict[str, asyncio.Future] = {}
         self._tasks: list[asyncio.Task] = []
@@ -120,17 +126,26 @@ class PiProcess:
         future: asyncio.Future = loop.create_future()
         self._pending[rid] = future
         self.last_used = time.time()
+        if payload.get("type") == "prompt":
+            self.busy = True
         try:
             await self._write(payload)
-            return await asyncio.wait_for(future, timeout)
+            response = await asyncio.wait_for(future, timeout)
         except asyncio.TimeoutError as exc:
             self._pending.pop(rid, None)
+            self.busy = False
             raise Timeout(
                 f"pi command {payload.get('type')!r} timed out after "
                 f"{timeout:g}s") from exc
+        except BaseException:
+            self.busy = False
+            raise
         finally:
             self._pending.pop(rid, None)
             self.last_used = time.time()
+        if payload.get("type") == "prompt" and response.get("success") is False:
+            self.busy = False
+        return response
 
     async def send_raw(self, command: dict) -> None:
         """Write a record that produces no correlated response (UI answers)."""
@@ -216,6 +231,11 @@ class PiProcess:
                            exc_info=True)
 
     async def _dispatch(self, record: dict) -> None:
+        # Any protocol traffic means the child is working: keep the idle reaper
+        # from killing a long run that has no inbound commands of its own.
+        self.last_used = time.time()
+        if record.get("type") == "agent_settled":
+            self.busy = False
         if record.get("type") == "response":
             rid = record.get("id")
             future = self._pending.get(str(rid)) if rid is not None else None
@@ -275,6 +295,8 @@ class PiProcess:
             "started_at": int(self.started_at * 1000),
             "idle_s": round(max(0.0, time.time() - self.last_used), 1),
             "exit_code": self.exit_code,
+            "busy": self.busy,
+            "resumed_from": str(self.resumed_from) if self.resumed_from else None,
             "stderr_tail": self.stderr[-8:],
         }
 
@@ -322,13 +344,37 @@ class PiRuntime:
         base = Path(getattr(paths, "state_dir", Path(".stackflowos")))
         return base / "pi" / str(project_id)
 
-    def _spawn_command(self, project_id: str) -> list[str]:
+    def _resume_target(self, project_id: str) -> Path | None:
+        """Newest persisted session in this project's session dir, if any.
+
+        ``--session-dir`` only changes *where* pi stores sessions: every spawn
+        still starts a brand-new one.  Without an explicit resume a child that
+        was reaped, evicted, crashed or lost to a hub restart came back empty,
+        which is what made the screen look like "refresh and the history is
+        gone".  Reopening the last file keeps the process table a cache and the
+        session file the source of truth.
+        """
+        directory = self._session_dir(project_id)
+        try:
+            candidates = [path for path in directory.glob("*.jsonl")
+                          if path.is_file() and path.stat().st_size > 0]
+            if not candidates:
+                return None
+            return max(candidates,
+                       key=lambda path: (path.stat().st_mtime, path.name))
+        except OSError:
+            return None
+
+    def _spawn_command(self, project_id: str, *,
+                       resume: Path | None = None) -> list[str]:
         cfg = self.cfg
         command = self.command_argv()
         command += ["--mode", "rpc"]
         session_dir = self._session_dir(project_id)
         session_dir.mkdir(parents=True, exist_ok=True)
         command += ["--session-dir", str(session_dir)]
+        if resume is not None:
+            command += ["--session", str(resume)]
         provider = str(getattr(cfg, "provider", "") or "").strip()
         model = str(getattr(cfg, "model", "") or "").strip()
         if provider:
@@ -362,13 +408,31 @@ class PiRuntime:
             if not workspace.is_dir():
                 raise NotFound(f"project workspace not found: {workspace}")
             env = {str(k): str(v) for k, v in (getattr(cfg, "env", None) or {}).items()}
-            process = PiProcess(project_id, self._spawn_command(project_id),
-                                workspace, env, self.on_record, logger=self.log)
+            resume = self._resume_target(project_id)
+            process = PiProcess(project_id,
+                                self._spawn_command(project_id, resume=resume),
+                                workspace, env, self.on_record, logger=self.log,
+                                resumed_from=resume)
             timeout = float(getattr(cfg, "startup_timeout_s", 20.0) or 20.0)
-            await process.start(timeout=timeout)
+            try:
+                await process.start(timeout=timeout)
+            except Exception:
+                if resume is None:
+                    raise
+                # One unreadable/foreign session file must not brick the whole
+                # project screen: log it and come up with a fresh session.
+                self.log.warning("pi rpc could not resume %s for %s; starting "
+                                 "a fresh session", resume, project_id,
+                                 exc_info=True)
+                process = PiProcess(project_id,
+                                    self._spawn_command(project_id),
+                                    workspace, env, self.on_record,
+                                    logger=self.log)
+                await process.start(timeout=timeout)
             self._procs[project_id] = process
-            self.log.info("pi rpc started for %s (pid=%s)", project_id,
-                          process.pid)
+            self.log.info("pi rpc started for %s (pid=%s, resumed_from=%s)",
+                          project_id, process.pid,
+                          process.resumed_from or "-")
             return process
 
     async def _make_room(self) -> None:
@@ -445,7 +509,11 @@ class PiRuntime:
         now = time.time() if now is None else now
         reaped: list[str] = []
         for project_id, process in list(self._procs.items()):
-            if process.alive and now - process.last_used >= ttl:
+            if not process.alive or process.busy:
+                # A turn is in flight: keep the child alive even if the model
+                # has been silent for a while (long tool call, slow provider).
+                continue
+            if now - process.last_used >= ttl:
                 await process.close(grace=2.0)
                 self._procs.pop(project_id, None)
                 reaped.append(project_id)

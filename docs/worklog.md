@@ -289,3 +289,41 @@
   Restart=always，`/healthz` 200）；重启后旧登录 cookie 失效，用 `stackflowos url` 重取。
 - 残余（不阻塞）：`_chat_context` 最坏约 2.1k 字符；offline/mock 下实体详情可用但开放式
   追问仍兜底；新角色需同步 `_ROLE_IDS`（有测试钉住）；两条提示词仍是两份拷贝，改动要成对。
+
+### 17:00–17:30 pi 屏「刷新一下历史就没了」：spawn 不续接会话（pi_agent）
+- 现象：pi 屏 `#/pi/p-3` 聊到一半，刷新页面（或过一阵再看）历史全空，只剩输入框。
+- 证据链（只读核查，未重启生产 hub）：
+  1. `ps` + `.stackflowos/pi/p-3/` 里躺着 **3 个孤儿会话文件**（14:29 / 16:11 / 17:14），
+     内容都完整（26KB / 586KB / 99KB），但只有最新的那份被当前进程使用。
+  2. `.stackflowos/logs/stackflowos.log` 对上了这个节奏：
+     `14:29 pi rpc started (pid=220233)` → `15:14 pi rpc reaped idle` →
+     `16:11 started (pid=341259)` → `16:52 reaped` → `17:14 started (pid=429281)`。
+     即进程是被**空闲回收器**按 `session_ttl_s=1800` 收掉的，不是刷新杀进程。
+  3. 拿真实 pi 实测（`/tmp/pitest`）：同一 `--session-dir` 连起两次，
+     第一次 3 条消息，第二次 `get_messages` = **0 条**、新开一个 `.jsonl`。
+     `--continue --session-dir` 能续上；但**换 cwd 后 `--continue` 静默开新会话**；
+     `--session <path>` 在任何 cwd 下都能精确续上。
+- 根因：`PiRuntime._spawn_command` 只传 `--session-dir`。该参数只决定**存到哪**，
+  不负责**续上**——每次 spawn 都是新会话，于是进程被回收/淘汰/崩溃/hub 重启后，
+  `/api/pi/thread` 返回空，前端 `refresh()` 如实显示「没有历史」。
+  进程表被当成了真相源，而真正的真相源（`.jsonl`）从来没被重新打开。
+- 修复（`stackflowos/pi_agent/runtime.py`）：
+  - `_resume_target(project_id)`：在 `<state>/pi/<project_id>/` 里挑 mtime 最新的非空
+    `.jsonl`；`_spawn_command(..., resume=)` 追加 `--session <它>`。续接目标曝光在
+    `PiProcess.resumed_from` 与 `/api/pi/status` 的 `resumed_from` 字段、启动日志里。
+  - 兜底：续接启动失败（文件被删/损坏/cwd 已变）→ warning + 以新会话重试一次，
+    不让一个坏文件把整屏打成 503。
+  - 顺手修掉两个同样会「丢历史」的漏洞：`busy` 标记（发 `prompt` 置位、
+    `agent_settled` 清位）让空闲回收器不再杀进行中的回合；任何协议记录都刷新
+    `last_used`，长工具调用里的静默不再被算作空闲。
+- 验证：`tests/test_pi_agent.py` 新增 5 例（续接选最新非空文件、空目录不带 `--session`、
+  坏文件兜底重试、忙时不回收、settle 后 busy 归零）；旧例 `test_idle_process_is_reaped`
+  改为先等 `pi.settled`（原来靠「立刻可回收」的时序，现在被 busy 挡住了）。
+  真实 pi 走 runtime 代码路径实测：`resumed_from` 命中旧会话，`get_messages` 回 3 条，
+  `sessionFile` 与旧文件一致。全量 **1434 passed / 1 failed / 3 skipped**，
+  唯一红的是 HEAD 上就红的 `test_front_i18n`（pi 屏缺 abort/new_session 按钮，
+  与本次改动无关）。
+- 残留：会话续接后，硬杀 hub（SIGKILL）留下的孤儿 pi 子进程仍会写同一份 `.jsonl`
+  （systemd SIGTERM 路径不存在此问题），已写进 `docs/team/pi.md` §2。
+- 待 operator 执行：`systemctl --user restart stackflowos-hub.service` 才会加载新代码；
+  重启后 p-3 会自动续上当前会话（最新 `.jsonl`）。
