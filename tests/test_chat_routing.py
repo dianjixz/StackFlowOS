@@ -88,6 +88,34 @@ class ChatRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("操作完成", text)
         self.assertIn("custom.tool", text)
 
+    def test_status_text_names_a_broken_service_unit(self):
+        snap = {
+            "projects": [], "agents": [], "approvals": [],
+            "units": [
+                {"unit_id": "sys.0", "kind": "sys", "tier": "system",
+                 "state": "ready", "status": "online"},
+                {"unit_id": "pi.0", "kind": "pi", "tier": "service",
+                 "state": "degraded", "status": "degraded",
+                 "reason": "pi not found in PATH"},
+            ],
+        }
+        self.app.snapshot = lambda: snap
+        text = self.app.chat._status_text()
+        self.assertIn("pi.0", text)
+        self.assertIn("异常单元", text)
+        self.assertIn("not found", text)
+
+    async def test_system_prompt_separates_units_from_project_agents(self):
+        # pi.0 is a service unit with no project: the model needs the roster
+        # rule or it answers "没有 pi agent" from the project agents list.
+        provider = ScriptedProvider()
+        self.app.chat.provider = provider
+        await self.app.chat._llm_reply("pi agent 在不在")
+        prompt = provider.calls[0][0]["content"]
+        self.assertIn("pi.0", prompt)
+        self.assertIn("units.list", prompt)
+        self.assertIn("两套名册", prompt)
+
     def test_clip_cuts_at_a_sentence_boundary(self):
         text = "这是第一句比较长的结论。" + "后面还有很多很多内容" * 10
         self.assertEqual(_clip(text, 20), "这是第一句比较长的结论。…")
@@ -292,6 +320,56 @@ class ChatObjectRoutingTests(unittest.IsolatedAsyncioTestCase):
         stalled = {item["id"]: item for item in ctx["stalled_agents"]}
         self.assertIn("agent-coder-4", stalled)
         self.assertIn("策略拒绝", stalled["agent-coder-4"]["error"])
+
+    def test_chat_context_names_units_instead_of_only_counting_them(self):
+        # 2026-11-30 operator report: the assistant answered "本轮注入的状态里没有
+        # pi agent" while ``pi.0`` was one of the 8 service units it had just
+        # counted.  Counts alone cannot answer "pi 在不在".
+        snap = self._fake_snapshot()
+        snap["units"] = [
+            {"unit_id": "sys.0", "kind": "sys", "tier": "system",
+             "state": "ready", "status": "online", "project_id": None},
+            {"unit_id": "llm.0", "kind": "llm", "tier": "service",
+             "state": "ready", "status": "online", "project_id": None},
+            {"unit_id": "pi.0", "kind": "pi", "tier": "service",
+             "state": "ready", "status": "online", "project_id": None,
+             "meta": {"processes": 1}},
+        ]
+        ctx = self.app.chat._chat_context(snap)
+        rows = {row["unit_id"]: row for row in ctx["units"]["list"]}
+        self.assertEqual(set(rows), {"sys.0", "llm.0", "pi.0"})
+        self.assertEqual(rows["pi.0"]["kind"], "pi")
+        self.assertEqual(rows["pi.0"]["project_id"], None)
+        self.assertEqual(rows["pi.0"]["processes"], 1)
+        self.assertEqual(ctx["units"]["by_tier"]["service"], 2)
+        self.assertEqual(ctx["units"]["problems"], [])
+
+    def test_chat_context_flags_a_broken_unit_with_its_reason(self):
+        snap = self._fake_snapshot()
+        snap["units"] = [
+            {"unit_id": "sys.0", "kind": "sys", "tier": "system",
+             "state": "ready", "status": "online"},
+            {"unit_id": "pi.0", "kind": "pi", "tier": "service",
+             "state": "degraded", "status": "degraded",
+             "reason": "pi not found in PATH"},
+        ]
+        ctx = self.app.chat._chat_context(snap)
+        problems = {row["unit_id"]: row for row in ctx["units"]["problems"]}
+        self.assertIn("pi.0", problems)
+        self.assertIn("not found", problems["pi.0"]["reason"])
+
+    def test_unit_list_tool_result_names_each_unit(self):
+        # The tool spec promises "列出在线单元"; rendering only a count made the
+        # model say "我查了，15 个" and still fail to name pi.0.
+        text = self.app.chat._explain_tool_result("unit.list", {"units": [
+            {"unit_id": "sys.0", "kind": "sys", "state": "ready"},
+            {"unit_id": "pi.0", "kind": "pi", "state": "degraded",
+             "reason": "pi not found in PATH"},
+        ]})
+        self.assertIn("pi.0", text)
+        self.assertIn("degraded", text)
+        self.assertIn("not found", text)
+        self.assertNotIn("操作完成", text)
 
     # -- E: measure words, "现在", side effects ---------------------------
     def test_measure_words_do_not_become_worker_numbers(self):

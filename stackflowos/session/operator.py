@@ -99,7 +99,9 @@ OPERATOR_TOOLS: dict[str, OperatorTool] = {
     "agent.kill": OperatorTool(
         "agent.kill", "agent.kill", "终止 Agent", {"agent_id": "string"}),
     "unit.list": OperatorTool(
-        "unit.list", "data.read", "列出单元进程", {}),
+        "unit.list", "data.read",
+        "列出单元进程（sys/service/worker 全都在内，例如 pi.0、mcp.0）",
+        {"kind": "string?", "project_id": "string?"}),
     "unit.kill": OperatorTool(
         "unit.kill", "unit.control", "终止一个单元", {"work_id": "string"}),
     "approval.list": OperatorTool(
@@ -641,7 +643,38 @@ class OperatorTools:
         return {"ok": await self.app.kill_agent(str(args.get("agent_id") or ""))}
 
     async def _unit_list(self, args: dict) -> dict:
-        return {"units": [u.to_dict() for u in self.app.registry.list()]}
+        """Operator view: every unit, not just spawned worker processes.
+
+        ``registry.list()`` only holds workers, so ``sys.0``/``pi.0``/``mcp.0``
+        were invisible here: the assistant could count 8 service units and still
+        answer "没有 pi agent". Operators are allowed the whole ``ps`` view;
+        workers keep the project-scoped ``unit.list`` sys action.
+        """
+        kind = str(args.get("kind") or "")
+        project_id = args.get("project_id")
+        # The control plane keeps the effective state (manual disable/drain
+        # overlays included); without it a disabled ``pi.0`` would still read
+        # ``ready`` and the assistant would tell the operator it is fine.
+        control = getattr(self.app, "unit_control", None)
+        state_of = getattr(control, "state_of", None)
+        units = []
+        for card in self.app.unit_cards():
+            if kind and str(card.get("kind") or "") != kind:
+                continue
+            if project_id is not None and \
+                    str(card.get("project_id") or "") != str(project_id):
+                continue
+            unit = dict(card)
+            unit_id = str(unit.get("unit_id") or unit.get("work_id") or "")
+            if unit_id and callable(state_of):
+                try:
+                    state = state_of(unit_id)
+                except Exception:  # noqa: BLE001 - advisory overlay
+                    state = None
+                if state:
+                    unit["state"] = state
+            units.append(unit)
+        return {"units": units}
 
     async def _unit_kill(self, args: dict) -> dict:
         return await self.app.kill_unit(str(args.get("work_id") or ""))

@@ -327,3 +327,34 @@
   （systemd SIGTERM 路径不存在此问题），已写进 `docs/team/pi.md` §2。
 - 待 operator 执行：`systemctl --user restart stackflowos-hub.service` 才会加载新代码；
   重启后 p-3 会自动续上当前会话（最新 `.jsonl`）。
+
+### 17:35–17:55 对话助手看不见 pi：单元只报计数、unit.list 只回个数（chat/operator）
+- 现象（operator 复述，17:32）：问「系统里应该有 pi agent，你能看到吗」，助手答「本轮注入的状态里没有
+  pi agent …… 线程 15 个单元（system 7 / service 8 / worker 0）」，把「项目 agents 名册里没有 pi」
+  说成了「系统里没有 pi」。
+- 核查（只读）：`GET /api/units` 里 `pi.0` 明明在——`kind=pi`、`tier=service`、`state=ready`、
+  `meta.processes=1`、abilities `pi.prompt/abort/session`，而且它就在助手自己念的那 8 个 service 里。
+- 三处真缺陷：
+  1. `session/chat.py::_chat_context` 的 `units` 只有 `total/online/by_tier` 计数，没有 unit_id/state/reason，
+     于是「pi 在不在」「哪个单元挂了」只能靠猜。
+  2. `session/chat.py::_explain_tool_result` 的 `unit.list` 只渲染「在线单元 15 个。」——工具 spec 却写着
+     「列出在线单元」，属于有工具名、无内容，比没工具更坏（会诱导「我查了，15 个」）。
+  3. 更深一层：`session/operator.py::_unit_list` 只查 `app.registry.list()`（只有 spawn 出来的 worker），
+     `sys.0`/`llm.0`/`pi.0` 这些服务单元根本不在返回里。所以就算助手真调了工具，也永远看不到 pi。
+- 修复：
+  - `_chat_context.units` 增加 `list`（unit_id/kind/tier/state/project_id/reason/processes，
+    services 优先、worker 最多 8 条、总量 24 条封顶）与 `problems`（state ∈ `PROBLEM_STATES`）。
+  - `unit.list` 渲染成 `unit_id[kind/state]（reason）` 列表；空列表如实说 0 个。
+  - `operator.py::_unit_list` 改走 `app.unit_cards()`（sys/service/worker 全量），支持 `kind`/`project_id`
+    过滤；**worker 走的 sys 动作 `unit.list` 不动**，仍按项目收窄（`tests/test_rpc_scope.py` 钉住）。
+  - 系统提示加一段口径：`agents` 是项目工人名册，系统服务只在 `units` 里（project_id=null），
+    worker 层为 0 ≠ 没进程；问服务在不在先看 `units.list`。
+  - `_status_text` 顺手补「异常单元：`pi.0`（degraded：…）」一行，并把在线判定换成
+    `units.control.ONLINE_STATES`/`PROBLEM_STATES`（禁用的 autonomy.0 不再被算成异常）。
+- 验证：新增 6 例（上下文列全单元、异常单元带 reason、unit.list 渲染含 unit_id、
+  `_status_text` 报异常单元、系统提示含两套名册、operator `unit.list` 含 sys.0/llm.0/pi.0 且 kind 过滤生效）；
+  真实 App 快照实测 `_chat_context` = 1962 字节、`pi.0` 行含 `reason`/`processes`。
+  全量 **1440 passed / 1 failed / 3 skipped**（红的那条仍是 HEAD 上就红的 `test_front_i18n`）。
+- 待 operator 执行：`systemctl --user restart stackflowos-hub.service`。
+- 补记（17:48）：operator `unit.list` 现在叠加控制面有效状态（`unit_control.state_of`），
+  手工 disable 的服务不会再被当成 ready；补一例测试（`sync_state("pi.0","disabled")` → 输出 `disabled`）。

@@ -279,6 +279,28 @@ class OperatorTests(unittest.IsolatedAsyncioTestCase):
         await self.app.operator_tool("project.archive", {"project_id": card["id"]})
         self.assertEqual(self.app.approvals.pending_count(), pending_before)
 
+    async def test_unit_list_shows_system_services_not_just_workers(self):
+        # 2026-11-30: registry.list() only holds spawned workers, so the
+        # assistant could count 8 services and still answer "没有 pi agent".
+        result = await self.app.operator_tool("unit.list", {})
+        self.assertTrue(result.get("ok"), result)
+        units = result["data"]["units"]
+        ids = {unit.get("unit_id") or unit.get("work_id") for unit in units}
+        self.assertIn("sys.0", ids)
+        self.assertIn("llm.0", ids)
+
+        self.app.config.pi.enabled = True
+        result = await self.app.operator_tool("unit.list", {"kind": "pi"})
+        rows = result["data"]["units"]
+        self.assertEqual([row.get("unit_id") for row in rows], ["pi.0"])
+        self.assertEqual(rows[0].get("tier"), "service")
+
+        # The control plane's effective state wins: a disabled pi must not be
+        # reported as ready.
+        self.app.unit_control.sync_state("pi.0", "disabled", "operator freeze")
+        result = await self.app.operator_tool("unit.list", {"kind": "pi"})
+        self.assertEqual(result["data"]["units"][0].get("state"), "disabled")
+
 
 if __name__ == "__main__":
     unittest.main()

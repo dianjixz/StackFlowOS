@@ -27,6 +27,7 @@ from typing import Any
 
 from ..errors import SfoError
 from ..kernel import Context
+from ..units.control import ONLINE_STATES, PROBLEM_STATES
 from ..util.jsonio import read_json, write_json
 from ..util.logging import get_logger
 from ..ai.llm import attach_runtime, complete
@@ -686,13 +687,27 @@ class ChatService:
                 lines.append("（没有进行中或待审的任务。）")
         else:
             lines.append("现在没有正在推进的项目。跟我说「创建一个项目：…」就能开工。")
-        online_units = [u for u in units if u.get("status") == "online"]
+        online_units = [u for u in units
+                        if (u.get("state") or u.get("status")) in ONLINE_STATES]
+        broken = [u for u in units
+                  if (u.get("state") or u.get("status")) in PROBLEM_STATES]
         working = [a for a in agents if a.get("status") in ("working", "waiting")]
         failed = [a for a in agents if a.get("status") in ("failed", "blocked")]
         stuck = f"（失败/阻塞 {len(failed)} 个）" if failed else ""
         lines.append("")
         lines.append(f"在线单元 **{len(online_units)}** 个，在岗 Agent **{len(working)}** 个"
                      f"{stuck}，待审批 **{len(approvals)}** 件。")
+        if broken:
+            # A count cannot tell the operator *which* service is down, and
+            # ``pi.0``/``mcp.0`` have no project of their own to show it in.
+            rows = []
+            for unit in broken[:6]:
+                label = unit.get("unit_id") or unit.get("work_id") or "?"
+                state = unit.get("state") or unit.get("status") or "?"
+                reason = _clip(str(unit.get("reason") or ""), 40)
+                rows.append(f"`{label}`（{state}"
+                            + (f"：{reason}" if reason else "") + "）")
+            lines.append("异常单元：" + "、".join(rows))
         if approvals:
             lines.append("有操作卡在审批口，切到「审批」就能放行或拒绝。")
         return "\n".join(lines)
@@ -829,6 +844,31 @@ class ChatService:
                 ],
             })
         units = snap.get("units") or []
+        # Counts alone cannot answer "pi 在不在" / "哪个单元挂了": the model saw
+        # 7/8/0 and had to guess.  Name the units (services first, workers capped)
+        # so a service that is not a project agent stays visible.
+        named = ([unit for unit in units
+                  if (unit.get("tier") or "worker") != "worker"]
+                 + [unit for unit in units
+                    if (unit.get("tier") or "worker") == "worker"][:8])[:24]
+        unit_rows: list[dict] = []
+        for unit in named:
+            row = {
+                "unit_id": str(unit.get("unit_id") or unit.get("work_id") or ""),
+                "kind": str(unit.get("kind") or ""),
+                "tier": str(unit.get("tier") or "worker"),
+                "state": str(unit.get("state") or unit.get("status") or ""),
+                "project_id": unit.get("project_id"),
+            }
+            reason = _clip(str(unit.get("reason") or ""), 80)
+            if reason:
+                row["reason"] = reason
+            processes = (unit.get("meta") or {}).get("processes")
+            if processes is not None:
+                row["processes"] = processes
+            unit_rows.append(row)
+        unit_problems = [row for row in unit_rows
+                         if row["state"] in PROBLEM_STATES]
         # Active workers, with the last thing each one said: when the operator
         # asks "它现在在做什么" the model needs that content, not just a status.
         active_agents: list[dict] = []
@@ -853,13 +893,14 @@ class ChatService:
                 "total": len(units),
                 "online": sum(
                     1 for unit in units
-                    if (unit.get("state") or unit.get("status")) in
-                    ("ready", "degraded", "online", "suspect", "draining")),
+                    if (unit.get("state") or unit.get("status")) in ONLINE_STATES),
                 "by_tier": {
                     tier: sum(1 for unit in units
                               if (unit.get("tier") or "worker") == tier)
                     for tier in ("system", "service", "worker")
                 },
+                "list": unit_rows,
+                "problems": unit_problems,
             },
             "agents": active_agents,
             # Workers that are stopped (blocked/failed) are the ones operators
@@ -906,7 +947,13 @@ class ChatService:
             "按真实结果对待，不要否认、也不要改口说成「我自己编的」；除此之外的"
             "历史叙述都不能当证据，拿不准就说「我记不清」，不要补写自白。"
             "系统状态数字只能来自本轮注入的实时状态或本轮工具返回，"
-            "不要复述历史消息里的旧数字。\n\n"
+            "不要复述历史消息里的旧数字。\n"
+            "项目 agents 与系统 units 是两套名册：`agents` 只有在项目里干活的工人；"
+            "系统级服务（sys.0、llm.0、mcp.0、pi.0 等）只出现在 `units.list` 里，"
+            "其 `project_id` 为 null。worker 层为 0 只表示没有项目工人在跑，"
+            "不等于系统里没有进程。问某个服务/进程（例如 pi agent）在不在时，"
+            "先看本轮注入的 `units.list` 或实调 unit.list，用 unit_id 回答，"
+            "不要拿项目 agents 名册当答案。\n\n"
             + catalog_text()
             + "\n\n实时状态（JSON，只包含聊天需要的摘要）："
             + json.dumps(self._chat_context(snap), ensure_ascii=False)
@@ -1024,7 +1071,20 @@ class ChatService:
             return f"Agent {len(agents)} 个：" + "、".join(
                 f"{a.get('role')}[{a.get('status')}]" for a in agents[:20])
         if tool == "unit.list":
-            return f"在线单元 {len(data.get('units') or [])} 个。"
+            units = data.get("units") or []
+            if not units:
+                return "在线单元 0 个。"
+            parts = []
+            for unit in units[:24]:
+                state = str(unit.get("state") or unit.get("status") or "?")
+                label = str(unit.get("unit_id") or unit.get("work_id") or "?")
+                kind = str(unit.get("kind") or unit.get("tier") or "?")
+                item = f"{label}[{kind}/{state}]"
+                reason = _clip(str(unit.get("reason") or ""), 60)
+                if reason:
+                    item += f"（{reason}）"
+                parts.append(item)
+            return f"在线单元 {len(units)} 个：" + "、".join(parts)
         if tool == "rule.list":
             return f"规则 {len(data.get('rules') or [])} 条。"
         if tool == "llm.test":
