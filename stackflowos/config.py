@@ -216,6 +216,38 @@ class AgentsCfg:
 
 
 @dataclass
+class PiCfg:
+    """pi agent integration (``stackflowos/pi_agent``).
+
+    Disabled by default: the runtime spawns one ``pi --mode rpc`` process per
+    project workspace, which needs the pi CLI (Node >= 22.19) on the hub host.
+    ``command`` is an argv prefix (``[]`` means ``["pi"]``); a ``.js`` entry
+    is launched with ``node``.  Posture A: pi's tools are audited but not
+    gated by ``approval.0`` -- the screen driving this is operator-only.
+    """
+
+    enabled: bool = False
+    #: argv prefix, e.g. ``["pi"]`` or ``["/usr/bin/node", "/opt/pi/cli.js"]``.
+    command: list[str] = field(default_factory=list)
+    #: Interpreter used when ``command[0]`` is a JavaScript entry point.
+    node: str = "node"
+    #: Extra CLI flags appended after ``--mode rpc`` (e.g. ``--no-mcp``).
+    args: list[str] = field(default_factory=list)
+    provider: str = ""
+    model: str = ""
+    #: Reclaim an idle pi process after this many seconds (0 = never).
+    session_ttl_s: float = 1800.0
+    #: Upper bound on concurrent pi processes; the least recently used one is
+    #: evicted when a new project needs a slot.
+    max_processes: int = 4
+    startup_timeout_s: float = 20.0
+    command_timeout_s: float = 120.0
+    #: Extra environment for the child, e.g. a provider key.  Values are
+    #: redacted from the public config like every other secret field.
+    env: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
 class AutonomyCfg:
     """The self-driving loop: patrol, dispatch, bounded self-approval.
 
@@ -381,6 +413,7 @@ DEFAULTS = {
     "security": dataclasses.asdict(SecurityCfg()),
     "llm": dataclasses.asdict(LLMCfg()),
     "agents": dataclasses.asdict(AgentsCfg()),
+    "pi": dataclasses.asdict(PiCfg()),
     "autonomy": dataclasses.asdict(AutonomyCfg()),
     "skills": dataclasses.asdict(SkillsCfg()),
     "plugins": dataclasses.asdict(PluginsCfg()),
@@ -397,6 +430,7 @@ _SECTIONS = {
     "security": SecurityCfg,
     "llm": LLMCfg,
     "agents": AgentsCfg,
+    "pi": PiCfg,
     "autonomy": AutonomyCfg,
     "skills": SkillsCfg,
     "plugins": PluginsCfg,
@@ -463,6 +497,17 @@ def _coerce(section: str, key: str, value: Any, expected: Any) -> Any:
         args = get_args(expected)
         item_type = args[0] if args else Any
         return [_coerce(section, key, item, item_type) for item in value]
+    if origin is dict:
+        if not isinstance(value, dict):
+            raise ConfigError(f"{section}.{key} must be an object")
+        args = get_args(expected)
+        key_type = args[0] if args else Any
+        value_type = args[1] if len(args) > 1 else Any
+        return {
+            _coerce(section, key, item_key, key_type):
+                _coerce(section, key, item_value, value_type)
+            for item_key, item_value in value.items()
+        }
     if origin is not None:
         # Optional[T] / T | None
         args = [a for a in get_args(expected) if a is not type(None)]
@@ -589,6 +634,22 @@ def _validate_section(name: str, section: Any) -> None:
             raise ConfigError("invalid transport port pool")
         if section.rpc_timeout_s <= 0:
             raise ConfigError("transport.rpc_timeout_s must be positive")
+    elif name == "pi":
+        if not isinstance(section.enabled, bool):
+            raise ConfigError("pi.enabled must be a boolean")
+        if section.session_ttl_s < 0:
+            raise ConfigError("pi.session_ttl_s must be >= 0")
+        if section.max_processes < 1:
+            raise ConfigError("pi.max_processes must be >= 1")
+        if section.startup_timeout_s <= 0 or section.command_timeout_s <= 0:
+            raise ConfigError("pi timeouts must be positive")
+        if any(not isinstance(item, str) for item in section.command):
+            raise ConfigError("pi.command must be a list of strings")
+        if any(not isinstance(item, str) for item in section.args):
+            raise ConfigError("pi.args must be a list of strings")
+        for key, value in section.env.items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                raise ConfigError("pi.env must map names to strings")
     elif name == "web":
         _validate_bind_policy(name, section)
         if not (1 <= section.port <= 65535):
@@ -1034,6 +1095,7 @@ class Config:
     security: SecurityCfg
     llm: LLMCfg
     agents: AgentsCfg
+    pi: PiCfg
     autonomy: AutonomyCfg
     skills: SkillsCfg
     plugins: PluginsCfg
