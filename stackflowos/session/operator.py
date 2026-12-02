@@ -13,6 +13,9 @@ circular import with :mod:`stackflowos.app`.
 from __future__ import annotations
 
 import json
+import re
+import shlex
+import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
@@ -72,13 +75,15 @@ OPERATOR_TOOLS: dict[str, OperatorTool] = {
         "project.files", "data.read", "列出项目工作区文件",
         {"project_id": "string", "path": "string?"}),
     "project.read": OperatorTool(
-        "project.read", "data.read", "读取项目工作区文本文件",
+        "project.read", "data.read",
+        "分页读取项目工作区文本文件；按 offset 字节续读，返回真实总字节数",
         {"project_id": "string", "path": "string",
+         "offset": "integer?", "limit": "integer?",
          "max_bytes": "integer?"}),
     "shell.exec": OperatorTool(
         "shell.exec", "shell.exec",
-        "在 hub 宿主机上跑一条 shell 命令（操作员本人权限；stdout/stderr 截断，"
-        "默认 60s、最长 600s，超时杀整个进程组；环境中的密钥类变量会被剔除）",
+        "在受限操作员工作区运行一条白名单命令（cwd 不得越出工作区；"
+        "stdout/stderr 截断，超时杀进程组；每次调用都写 logs/operator）",
         {"command": "string", "cwd": "string?", "timeout_s": "number?"}),
     "task.list": OperatorTool(
         "task.list", "data.read", "列出任务",
@@ -565,28 +570,147 @@ class OperatorTools:
 
         security = getattr(self.app.config, "security", None)
         if security is not None and not bool(getattr(security, "allow_shell", True)):
+            self._log_shell({
+                "tool": "shell.exec",
+                "command": str(args.get("command") or ""),
+                "approval": "denied",
+                "error": "security.allow_shell=false",
+            })
             raise BadRequest(
                 "shell execution is disabled (security.allow_shell=false)")
         command = str(args.get("command") or "").strip()
         if not command:
+            self._log_shell({
+                "tool": "shell.exec", "approval": "denied",
+                "error": "command is required",
+            })
             raise BadRequest("command is required")
+        operator_cfg = getattr(self.app.config, "operator", None)
         configured_max = float(getattr(security, "shell_max_timeout_s", MAX_TIMEOUT_S)
                               or MAX_TIMEOUT_S)
+        default_timeout = float(getattr(
+            operator_cfg, "shell_timeout_s", configured_max) or configured_max)
         timeout_s = clamp_timeout(args.get("timeout_s"),
                                   maximum=min(configured_max, MAX_TIMEOUT_S))
+        if args.get("timeout_s") in (None, ""):
+            timeout_s = min(default_timeout, configured_max, MAX_TIMEOUT_S)
         paths = getattr(self.app.config, "paths", None)
-        default_root = Path(getattr(paths, "root", Path.cwd()))
+        default_root = Path(getattr(paths, "root", Path.cwd())).resolve()
         cwd = (Path(str(args.get("cwd") or default_root)).expanduser()).resolve()
+        if cwd != default_root and default_root not in cwd.parents:
+            self._log_shell({
+                "tool": "shell.exec", "cwd": str(cwd), "command": command,
+                "approval": "denied", "error": "cwd outside operator workspace",
+            })
+            raise BadRequest(
+                f"cwd must stay inside the operator workspace: {default_root}")
         if not cwd.is_dir():
+            self._log_shell({
+                "tool": "shell.exec", "cwd": str(cwd), "command": command,
+                "approval": "denied", "error": "cwd is not a directory",
+            })
             raise BadRequest(f"cwd is not a directory: {cwd}")
+        self._validate_shell_command(command, operator_cfg)
         writable = [default_root]
         state_dir = getattr(paths, "state_dir", None)
         if state_dir:
             writable.append(Path(state_dir))
         sandbox = wrap_shell_command(self.app.config, command, cwd=cwd,
                                      writable_paths=writable, logger=self.log)
-        return await run_shell(command, cwd=cwd, timeout_s=timeout_s,
-                               sandbox=sandbox)
+        capture = int(getattr(operator_cfg, "shell_max_output_bytes",
+                              64 * 1024) or 64 * 1024)
+        result = await run_shell(
+            command, cwd=cwd, timeout_s=timeout_s, sandbox=sandbox,
+            max_capture=capture)
+        result["log"] = self._log_shell({
+            "tool": "shell.exec",
+            "cwd": str(cwd),
+            "command": command,
+            "exit_code": result.get("exit_code"),
+            "timed_out": bool(result.get("timed_out")),
+            "duration_ms": result.get("duration_ms"),
+            "stdout_bytes": len(str(result.get("stdout") or "").encode("utf-8")),
+            "stderr_bytes": len(str(result.get("stderr") or "").encode("utf-8")),
+            "truncated": bool(result.get("truncated")),
+            "approval": "auto",
+            "stdout_tail": str(result.get("stdout") or "")[-2000:],
+            "stderr_tail": str(result.get("stderr") or "")[-1000:],
+        })
+        return result
+
+    def _validate_shell_command(self, command: str, cfg: Any) -> None:
+        """Fail closed unless the command is one whitelisted simple command."""
+        allowed = {
+            str(item).strip() for item in (
+                getattr(cfg, "shell_commands", None) or [])
+            if str(item).strip()
+        }
+        try:
+            lexer = shlex.shlex(command, posix=True,
+                                punctuation_chars=";&|<>`")
+            lexer.whitespace_split = True
+            tokens = list(lexer)
+        except ValueError as exc:
+            self._log_shell({
+                "tool": "shell.exec", "command": command,
+                "approval": "denied", "error": f"invalid command: {exc}",
+            })
+            raise BadRequest(f"invalid shell command: {exc}") from exc
+        control = [token for token in tokens
+                   if token and set(token) <= set(";&|<>`")]
+        if control or "$(" in command:
+            self._log_shell({
+                "tool": "shell.exec", "command": command,
+                "approval": "denied",
+                "error": "shell control operators are not allowed",
+            })
+            raise BadRequest(
+                "shell control operators are not allowed; run one simple "
+                "whitelisted command per call")
+        if not tokens:
+            raise BadRequest("command is required")
+        executable = re.split(r"[\\/]", tokens[0])[-1]
+        if executable not in allowed:
+            self._log_shell({
+                "tool": "shell.exec", "command": command,
+                "approval": "denied",
+                "error": f"command {executable!r} is not allowed",
+            })
+            raise BadRequest(
+                f"command {executable!r} is not in operator.shell_commands "
+                f"({', '.join(sorted(allowed))})")
+        dangerous = re.compile(
+            r"(?is)(?<![A-Za-z0-9_])"
+            r"(sudo|su|curl|wget|ssh|scp|rm|dd|mkfs)"
+            r"(?![A-Za-z0-9_])|"
+            r"git\s+(push|reset\s+--hard|clean\s+-[a-z]*f)|"
+            r"chmod\s+777")
+        if dangerous.search(command):
+            self._log_shell({
+                "tool": "shell.exec", "command": command,
+                "approval": "denied", "error": "dangerous command pattern",
+            })
+            raise BadRequest("command matches a hard-denied operator pattern")
+
+    def _log_shell(self, payload: dict) -> str:
+        """Append one redacted JSON line and return its durable path."""
+        from pathlib import Path
+
+        paths = getattr(self.app.config, "paths", None)
+        root = Path(getattr(paths, "root", Path.cwd())).resolve()
+        directory = root / "logs" / "operator"
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / f"{time.strftime('%Y-%m-%d')}.log"
+        record = {
+            "ts": int(time.time() * 1000),
+            "agent_id": "operator",
+            **payload,
+        }
+        line = json.dumps(_redact_data(record), ensure_ascii=False,
+                          default=str)
+        with target.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+        return str(target)
 
     async def _project_files(self, args: dict) -> dict:
         from pathlib import Path
@@ -647,10 +771,67 @@ class OperatorTools:
             raise BadRequest(f"not a file: {relative}")
         if self._denied_path(target):
             raise BadRequest("path is not readable (StackFlowOS state)")
-        limit = min(int(args.get("max_bytes") or 200_000), 2_000_000)
-        raw = target.read_bytes()[:limit]
-        return {"path": relative, "content": raw.decode("utf-8", "replace"),
-                "truncated": target.stat().st_size > limit}
+        offset = self._byte_arg(args.get("offset"), "offset", 0, 0,
+                                2_000_000_000)
+        requested_limit = args.get("limit")
+        if requested_limit in (None, ""):
+            requested_limit = args.get("max_bytes")
+        limit = self._byte_arg(requested_limit, "limit", 16_384, 1, 65_536)
+        with target.open("rb") as handle:
+            info = handle.seek(0, 2)
+            handle.seek(0)
+            total_bytes = int(info)
+            if offset >= total_bytes:
+                return {
+                    "path": relative,
+                    "content": "",
+                    "offset": offset,
+                    "total_bytes": total_bytes,
+                    "next_offset": None,
+                    "truncated": False,
+                }
+            handle.seek(offset)
+            first = handle.read(1)
+            while first and 0x80 <= first[0] <= 0xBF:
+                offset += 1
+                first = handle.read(1)
+            if not first:
+                return {
+                    "path": relative,
+                    "content": "",
+                    "offset": offset,
+                    "total_bytes": total_bytes,
+                    "next_offset": None,
+                    "truncated": False,
+                }
+            raw = first + handle.read(limit - 1)
+        next_offset = offset + len(raw)
+        if next_offset >= total_bytes:
+            next_offset = None
+        return {
+            "path": relative,
+            "content": raw.decode("utf-8", "replace"),
+            "offset": offset,
+            "total_bytes": total_bytes,
+            "next_offset": next_offset,
+            "truncated": next_offset is not None,
+        }
+
+    @staticmethod
+    def _byte_arg(value: Any, name: str, default: int,
+                  minimum: int, maximum: int) -> int:
+        if value in (None, ""):
+            return default
+        if isinstance(value, bool) or not isinstance(value, (int, str)):
+            raise BadRequest(f"{name} must be an integer")
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            raise BadRequest(f"{name} must be an integer") from None
+        if parsed < minimum or parsed > maximum:
+            raise BadRequest(
+                f"{name} must be between {minimum} and {maximum}")
+        return parsed
 
     async def _task_list(self, args: dict) -> dict:
         tasks = self.app.projects.task_list(

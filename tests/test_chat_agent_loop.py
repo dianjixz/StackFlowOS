@@ -160,7 +160,7 @@ class ChatAgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.events("chat.step")), 1)
 
     async def test_step_budget_runs_out_honestly(self):
-        self.app.chat.max_steps = 2
+        self.app.config.operator.max_tool_steps = 2
         provider = NativeProvider([
             call("c1", "unit_list"),
             call("c2", "sys_status", verbose=True),
@@ -170,7 +170,9 @@ class ChatAgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.app.chat.provider = provider
         answer = await self.app.chat._llm_reply("一直查下去")
 
-        self.assertIn("用满了 2 步", answer)
+        self.assertIn("已达到工具步数上限（2 步）", answer)
+        self.assertIn('"truncated": true', answer)
+        self.assertIn('"remaining"', answer)
         self.assertEqual(len(provider.calls), 2)
         self.assertEqual(len(self.events("chat.step")), 2)
 

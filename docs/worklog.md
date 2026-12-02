@@ -447,3 +447,16 @@
   全量 **1479 passed / 1 failed / 3 skipped**（红仍是 HEAD 就红的 `test_front_i18n`）。
 - 未做（分阶段）：agents.json / chat.json / approvals.json / rules.json / leases 仍为 JSON；
   已具备的路径是 `storage.backend=sqlite` + `sfo storage-migrate [--include-projects]`。
+
+### 17:20–17:45 操作员环境 E1/E2/E3：分页、步数预算、受限 shell
+- E1：`project.read` 增加 `offset/limit`（`max_bytes` 兼容别名），以文件真实 `stat` 返回
+  `total_bytes/offset/next_offset/truncated`；UTF-8 中间字节会向后对齐。工具结果上限从固定
+  6000 字符改为 `operator.max_tool_result_chars`（默认 64 KiB），单次可完整承接 16 KiB 页面。
+- E2：新增 `operator.max_tool_steps`（默认 12、可热加载）；真正耗尽时返回
+  `{"truncated":true,"reason":"max_tool_steps","remaining":[...]}`，分页读取会生成可直接续跑的
+  `next_offset` 待办。
+- E3：`shell.exec` 现在受 `operator.shell_commands` 白名单、危险模式拒绝、真实路径 cwd 约束、
+  可配置超时/输出上限约束；成功、拒绝、超时都追加到 `logs/operator/YYYY-MM-DD.log`。
+- 测试：`tests/test_operator_shell.py` 覆盖真实 UTF-8 字节分页、10 KiB 内容不被通用上限截断、
+  白名单/cwd 逃逸/危险命令、日志、超时与进程组回收；`tests/test_chat_agent_loop.py` 覆盖
+  truncated + remaining 结构。

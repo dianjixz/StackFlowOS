@@ -10,6 +10,7 @@ a secret-stripped environment, and the worker-grade OS sandbox when enabled.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import tempfile
 import time
@@ -41,19 +42,26 @@ class OperatorShellTests(unittest.IsolatedAsyncioTestCase):
     # -- the tool ---------------------------------------------------------
     async def test_the_assistant_can_run_a_command(self):
         result = await self.app.operator_tool(
-            "shell.exec", {"command": "echo hello-shell"})
+            "shell.exec", {
+                "command": "python3 -c \"print('hello-shell')\"",
+            })
         self.assertTrue(result["ok"], result)
         data = result["data"]
         self.assertEqual(data["exit_code"], 0)
         self.assertIn("hello-shell", data["stdout"])
         self.assertFalse(data["timed_out"])
+        self.assertTrue(data["log"].endswith(".log"))
         self.assertTrue(any(row["data"].get("tool") == "shell.exec"
                             for row in self.audit()),
                         "shell.exec must be audited like every operator tool")
 
     async def test_nonzero_exit_is_reported_not_hidden(self):
         result = await self.app.operator_tool(
-            "shell.exec", {"command": "sh -c 'echo boom >&2; exit 3'"})
+            "shell.exec", {
+                "command": (
+                    "python3 -c \"import sys; print('boom', file=sys.stderr); "
+                    "raise SystemExit(3)\""),
+            })
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["data"]["exit_code"], 3)
         self.assertIn("boom", result["data"]["stderr"])
@@ -61,7 +69,10 @@ class OperatorShellTests(unittest.IsolatedAsyncioTestCase):
     async def test_timeout_kills_the_process_group(self):
         started = time.monotonic()
         result = await self.app.operator_tool(
-            "shell.exec", {"command": "sleep 30", "timeout_s": 1})
+            "shell.exec", {
+                "command": "python3 -c \"import time; time.sleep(30)\"",
+                "timeout_s": 1,
+            })
         elapsed = time.monotonic() - started
         self.assertTrue(result["ok"], result)
         self.assertTrue(result["data"]["timed_out"])
@@ -87,7 +98,12 @@ class OperatorShellTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(os.environ.pop, "SFO_TEST_API_TOKEN", None)
         os.environ["SFO_TEST_PLAIN"] = "visible"
         self.addCleanup(os.environ.pop, "SFO_TEST_PLAIN", None)
-        result = await self.app.operator_tool("shell.exec", {"command": "env"})
+        result = await self.app.operator_tool("shell.exec", {
+            "command": (
+                "python3 -c \"import os; "
+                "print(os.environ.get('SFO_TEST_API_TOKEN', 'missing')); "
+                "print(os.environ.get('SFO_TEST_PLAIN', 'missing'))\""),
+        })
         self.assertTrue(result["ok"], result)
         self.assertNotIn("super-secret-value", result["data"]["stdout"])
         self.assertIn("visible", result["data"]["stdout"])
@@ -102,7 +118,8 @@ class OperatorShellTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_allow_shell_false_switches_it_off(self):
         self.app.config.security.allow_shell = False
-        result = await self.app.operator_tool("shell.exec", {"command": "echo hi"})
+        result = await self.app.operator_tool(
+            "shell.exec", {"command": "python3 -c \"print('hi')\""})
         self.assertFalse(result["ok"])
         self.assertIn("allow_shell", result["error"])
 
@@ -110,8 +127,41 @@ class OperatorShellTests(unittest.IsolatedAsyncioTestCase):
         for bad in (0, -1, "abc", True, float("inf")):
             with self.subTest(timeout=bad):
                 result = await self.app.operator_tool(
-                    "shell.exec", {"command": "echo hi", "timeout_s": bad})
+                    "shell.exec", {
+                        "command": "python3 -c \"print('hi')\"",
+                        "timeout_s": bad,
+                    })
                 self.assertFalse(result["ok"], f"{bad!r} should be refused")
+
+    async def test_workspace_escape_is_denied_and_logged(self):
+        result = await self.app.operator_tool(
+            "shell.exec", {"command": "ls", "cwd": str(self.tmp.parent)})
+        self.assertFalse(result["ok"])
+        self.assertIn("workspace", result["error"])
+        log_rows = self._operator_log_rows()
+        self.assertEqual(log_rows[-1]["approval"], "denied")
+        self.assertIn("cwd outside", log_rows[-1]["error"])
+
+    async def test_command_whitelist_and_dangerous_patterns_fail_closed(self):
+        outside = await self.app.operator_tool(
+            "shell.exec", {"command": "echo should-not-run"})
+        self.assertFalse(outside["ok"])
+        self.assertIn("not in operator.shell_commands", outside["error"])
+
+        dangerous = await self.app.operator_tool(
+            "shell.exec", {"command": "python3 -c \"import os; "
+                                       "os.system('sudo true')\""})
+        self.assertFalse(dangerous["ok"])
+        self.assertIn("hard-denied", dangerous["error"])
+        rows = self._operator_log_rows()
+        self.assertTrue(all(row["approval"] == "denied" for row in rows[-2:]))
+
+    def _operator_log_rows(self) -> list[dict]:
+        directory = self.tmp / "logs" / "operator"
+        files = sorted(directory.glob("*.log"))
+        self.assertTrue(files, "operator shell must write logs/operator")
+        return [json.loads(line) for line in
+                files[-1].read_text(encoding="utf-8").splitlines() if line]
 
     # -- helpers ----------------------------------------------------------
     def test_shell_env_drops_secret_looking_names(self):
@@ -136,7 +186,8 @@ class OperatorShellTests(unittest.IsolatedAsyncioTestCase):
                 self.responses = [
                     LLMResult(text="", tool_calls=[
                         ToolCall("c1", "shell_exec",
-                                 {"command": "echo from-the-assistant"})]),
+                                 {"command": "python3 -c "
+                                             "\"print('from-the-assistant')\""})]),
                     "命令输出：from-the-assistant",
                 ]
 
@@ -158,6 +209,78 @@ class OperatorShellTests(unittest.IsolatedAsyncioTestCase):
     def test_shell_exec_is_in_the_prompt_catalogue(self):
         from stackflowos.session.operator import catalog_text
         self.assertIn("shell.exec", catalog_text())
+
+
+class OperatorProjectReadTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self._tmp = tempfile.TemporaryDirectory(
+            dir=str(REPO / ".stackflowos" / "tmp"))
+        self.tmp = Path(self._tmp.name)
+        self.app = App(Config.load(root=self.tmp, state_dir=self.tmp / "state"))
+        await self.app.start()
+        self.project = self.app.projects.create("Read Project", "pagination")
+        self.workspace = Path(self.project.workspace)
+        self.workspace.mkdir(parents=True, exist_ok=True)
+
+    async def asyncTearDown(self):
+        await self.app.stop()
+        self._tmp.cleanup()
+
+    async def test_project_read_pages_by_real_utf8_bytes(self):
+        payload = ("alpha\n" * 1200).encode("utf-8")
+        (self.workspace / "large.txt").write_bytes(payload)
+        first = await self.app.operator_tool("project.read", {
+            "project_id": self.project.id,
+            "path": "large.txt",
+            "offset": 0,
+            "limit": 4096,
+        })
+        self.assertTrue(first["ok"], first)
+        data = first["data"]
+        self.assertEqual(data["total_bytes"], len(payload))
+        self.assertEqual(data["offset"], 0)
+        self.assertEqual(data["next_offset"], 4096)
+        self.assertTrue(data["truncated"])
+        self.assertEqual(data["content"].encode("utf-8"), payload[:4096])
+
+        second = await self.app.operator_tool("project.read", {
+            "project_id": self.project.id,
+            "path": "large.txt",
+            "offset": data["next_offset"],
+            "limit": 65536,
+        })
+        self.assertTrue(second["ok"], second)
+        self.assertEqual(second["data"]["next_offset"], None)
+        self.assertFalse(second["data"]["truncated"])
+
+    async def test_project_read_aligns_to_utf8_boundary_and_honours_alias(self):
+        raw = "a好b".encode("utf-8")
+        (self.workspace / "unicode.txt").write_bytes(raw)
+        result = await self.app.operator_tool("project.read", {
+            "project_id": self.project.id,
+            "path": "unicode.txt",
+            "offset": 2,
+            "max_bytes": 10,
+        })
+        self.assertTrue(result["ok"], result)
+        data = result["data"]
+        self.assertEqual(data["offset"], 4)
+        self.assertEqual(data["content"], "b")
+        self.assertEqual(data["total_bytes"], len(raw))
+
+    async def test_project_read_output_reaches_the_model_without_4k_clip(self):
+        text = "0123456789\n" * 900
+        (self.workspace / "ten-k.txt").write_text(text, encoding="utf-8")
+        content, _summary = await self.app.chat._run_tool(
+            self.app.operator_tool, "project.read", {
+                "project_id": self.project.id,
+                "path": "ten-k.txt",
+            }, 1)
+        result = json.loads(content)
+        self.assertFalse(result["data"]["truncated"])
+        self.assertEqual(result["data"]["total_bytes"],
+                         len(text.encode("utf-8")))
+        self.assertEqual(result["data"]["content"], text)
 
 
 if __name__ == "__main__":

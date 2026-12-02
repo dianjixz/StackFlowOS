@@ -37,10 +37,8 @@ from .operator import catalog_text, native_tool_schemas, tool_names
 
 MAX_HISTORY = 200
 
-#: Tool steps one assistant turn may take before it must answer.
-#: A real agent needs a few hops (look, fix, verify); an unbounded loop would
-#: hold the chat turn (and the operator's attention) forever.
-MAX_CHAT_STEPS = 6
+#: Fallback tool-step budget when no ``operator.max_tool_steps`` is available.
+MAX_CHAT_STEPS = 12
 #: Wall-clock budget for the whole turn; each provider call has its own timeout,
 #: this only stops a slow model from stacking six of them.
 CHAT_LOOP_BUDGET_S = 240.0
@@ -1040,12 +1038,18 @@ class ChatService:
 
     # -- the assistant as a real agent -----------------------------------
     def _loop_max_steps(self) -> int:
-        """Steps allowed per turn (``chat.max_steps`` when someone sets it)."""
+        """Steps allowed per turn (``operator.max_tool_steps`` by default)."""
+        configured = None
+        config = getattr(self.app, "config", None)
+        operator_cfg = getattr(config, "operator", None)
+        if operator_cfg is not None:
+            configured = getattr(operator_cfg, "max_tool_steps", None)
         try:
-            value = int(getattr(self, "max_steps", MAX_CHAT_STEPS))
+            value = int(getattr(self, "max_steps", configured
+                                if configured is not None else MAX_CHAT_STEPS))
         except (TypeError, ValueError):
             value = MAX_CHAT_STEPS
-        return max(1, min(24, value))
+        return max(1, min(64, value))
 
     def _operator_runner(self) -> Any:
         return (getattr(self.app, "operator_tool", None)
@@ -1077,6 +1081,7 @@ class ChatService:
         deadline = time.monotonic() + CHAT_LOOP_BUDGET_S
         last_signature: tuple | None = None
         last_summary = ""
+        last_tool: tuple[str, dict, dict] | None = None
         for step in range(1, limit + 1):
             if self._closed:
                 return last_summary or "（会话已关闭）"
@@ -1112,6 +1117,12 @@ class ChatService:
                 for _call, rid, name, args in plan:
                     content, last_summary = await self._run_tool(
                         runner, name, args, step)
+                    last_tool = (name, dict(args), {})
+                    try:
+                        last_tool = (name, dict(args),
+                                     json.loads(content).get("data") or {})
+                    except (TypeError, ValueError):
+                        pass
                     messages.append({"role": "tool", "tool_call_id": rid,
                                      "content": content})
                 continue
@@ -1127,16 +1138,55 @@ class ChatService:
                 messages.append({"role": "assistant", "content": raw})
                 content, last_summary = await self._run_tool(
                     runner, name, args, step)
+                last_tool = (name, dict(args), {})
+                try:
+                    last_tool = (name, dict(args),
+                                 json.loads(content).get("data") or {})
+                except (TypeError, ValueError):
+                    pass
                 # Legacy providers have no ``tool`` role: keep the historical
                 # "工具结果" user message so their prompt contract still holds.
                 messages.append({"role": "user", "content": f"工具结果：{content}"})
                 continue
             return raw or self._fallback_text(text)
-        return (f"我用满了 {limit} 步工具调用，先停在这里，避免把一次对话变成"
-                "跑不完的任务。每一步都写进了事件流（operator.action）；"
-                "如果还差最后一步，直接说「继续」我就接着做。"
-                + (f"\n上一步的结果：{_clip(last_summary, 400)}"
-                   if last_summary else ""))
+        pending = self._pending_after_step_limit(last_tool)
+        notice = {
+            "truncated": True,
+            "reason": "max_tool_steps",
+            "steps_used": limit,
+            "max_tool_steps": limit,
+            "remaining": pending,
+            "last_result": _clip(last_summary, 400),
+        }
+        return (
+            f"本轮已达到工具步数上限（{limit} 步），已明确截断；"
+            "每一步都写进了事件流（operator.action）。\n"
+            f"剩余待办：\n```json\n"
+            f"{json.dumps(notice, ensure_ascii=False, indent=2)}\n```\n"
+            "直接说「继续」即可从这份剩余待办接着做。")
+
+    @staticmethod
+    def _pending_after_step_limit(
+            last_tool: tuple[str, dict, dict] | None) -> list[dict]:
+        """Turn the last partial result into a concrete resume instruction."""
+        if last_tool:
+            name, args, data = last_tool
+            if name in ("project.read", "fs.read") \
+                    and data.get("next_offset") is not None:
+                resume = dict(args)
+                resume["offset"] = data["next_offset"]
+                resume.pop("max_bytes", None)
+                return [{
+                    "tool": name,
+                    "args": resume,
+                    "reason": (
+                        f"继续读取：已到 {data.get('next_offset')} / "
+                        f"{data.get('total_bytes')} 字节"),
+                }]
+        return [{
+            "action": "continue",
+            "reason": "处理最后一次工具返回，并完成尚未给出的结论或操作",
+        }]
 
     @staticmethod
     def _step_stream(on_delta: Any) -> Any:
@@ -1198,8 +1248,17 @@ class ChatService:
         elif outcome.get("data"):
             payload["data"] = outcome["data"]
         text = json.dumps(payload, ensure_ascii=False, default=str)
-        if len(text) > TOOL_RESULT_CHARS:
-            text = (text[:TOOL_RESULT_CHARS]
+        limit_chars = TOOL_RESULT_CHARS
+        operator_cfg = getattr(getattr(self.app, "config", None),
+                               "operator", None)
+        configured = getattr(operator_cfg, "max_tool_result_chars", None)
+        if configured is not None:
+            try:
+                limit_chars = max(1024, min(1024 * 1024, int(configured)))
+            except (TypeError, ValueError):
+                pass
+        if len(text) > limit_chars:
+            text = (text[:limit_chars]
                     + "…[结果已截断；需要细节就再查一次并缩小范围]")
         return text, summary
 
@@ -1352,8 +1411,12 @@ class ChatService:
                     + ("、".join(names) + more if names else "（空）"))
         if tool == "project.read":
             content = str(data.get("content") or "")
-            suffix = "（已截断）" if data.get("truncated") else ""
-            return (f"`{data.get('path')}` 的内容{suffix}：\n```\n"
+            total = data.get("total_bytes")
+            offset = data.get("offset")
+            next_offset = data.get("next_offset")
+            suffix = (f"；已读 {offset}..{offset + len(content.encode('utf-8'))}"
+                      f" / {total} 字节；next_offset={next_offset}")
+            return (f"`{data.get('path')}` 的内容（true stat{suffix}）：\n```\n"
                     + content[:1200] + "\n```")
         if tool == "project.list":
             projects = data.get("projects") or []

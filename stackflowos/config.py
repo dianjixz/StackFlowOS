@@ -151,6 +151,31 @@ class SecurityCfg:
 
 
 @dataclass
+class OperatorCfg:
+    """The assistant/operator execution envelope.
+
+    The chat assistant is the human operator's proxy, but an unbounded agent
+    loop or an unrestricted host shell makes a single dialog turn capable of
+    running forever or reaching outside the workspace.  These values are
+    deliberately configurable and hot-reloadable through ``config.set``.
+    """
+
+    #: Tool-decide-tool steps allowed in one assistant turn.
+    max_tool_steps: int = 12
+    #: Commands the assistant shell may start (basename match).
+    shell_commands: list[str] = field(default_factory=lambda: [
+        "git", "python3", "pytest", "ls", "cat", "grep", "find",
+        "wc", "head", "tail", "sed", "pwd",
+    ])
+    #: Default command timeout when the tool call omits ``timeout_s``.
+    shell_timeout_s: float = 120.0
+    #: Bytes captured from each of stdout/stderr before the rest is drained.
+    shell_max_output_bytes: int = 64 * 1024
+    #: Characters of a tool result fed back to the model in one step.
+    max_tool_result_chars: int = 64 * 1024
+
+
+@dataclass
 class LLMCfg:
     provider: str = "mock"          # mock | openai | anthropic | gemini
     base_url: str = ""
@@ -424,6 +449,7 @@ DEFAULTS = {
     "transport": dataclasses.asdict(TransportCfg()),
     "web": dataclasses.asdict(WebCfg()),
     "security": dataclasses.asdict(SecurityCfg()),
+    "operator": dataclasses.asdict(OperatorCfg()),
     "llm": dataclasses.asdict(LLMCfg()),
     "agents": dataclasses.asdict(AgentsCfg()),
     "pi": dataclasses.asdict(PiCfg()),
@@ -441,6 +467,7 @@ _SECTIONS = {
     "transport": TransportCfg,
     "web": WebCfg,
     "security": SecurityCfg,
+    "operator": OperatorCfg,
     "llm": LLMCfg,
     "agents": AgentsCfg,
     "pi": PiCfg,
@@ -751,6 +778,24 @@ def _validate_section(name: str, section: Any) -> None:
             raise ConfigError("security.sandbox_tmp_mb out of range")
         if not (256 <= section.audit_max_field_chars <= 65536):
             raise ConfigError("security.audit_max_field_chars out of range")
+    elif name == "operator":
+        if not (1 <= section.max_tool_steps <= 64):
+            raise ConfigError("operator.max_tool_steps out of range (1..64)")
+        if not section.shell_commands or any(
+                not isinstance(item, str) or not item.strip()
+                for item in section.shell_commands):
+            raise ConfigError(
+                "operator.shell_commands must contain non-empty strings")
+        if section.shell_timeout_s <= 0:
+            raise ConfigError("operator.shell_timeout_s must be positive")
+        if not (1024 <= section.shell_max_output_bytes <= 16 * 1024 * 1024):
+            raise ConfigError(
+                "operator.shell_max_output_bytes out of range "
+                "(1024..16777216)")
+        if not (1024 <= section.max_tool_result_chars <= 1024 * 1024):
+            raise ConfigError(
+                "operator.max_tool_result_chars out of range "
+                "(1024..1048576)")
     elif name == "llm":
         if section.provider not in ("mock", "openai", "anthropic", "gemini"):
             raise ConfigError(
@@ -1114,6 +1159,7 @@ class Config:
     transport: TransportCfg
     web: WebCfg
     security: SecurityCfg
+    operator: OperatorCfg
     llm: LLMCfg
     agents: AgentsCfg
     pi: PiCfg
