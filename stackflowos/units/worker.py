@@ -178,7 +178,8 @@ async def run_worker(args: argparse.Namespace) -> int:
     # polling sys.config.get through the existing RPC client.
     reloader = install_config_reload(
         unit, cfg, sys=sys_api, logger=log,
-        rebuild_brain=lambda: _make_brain(args.role, cfg))
+        rebuild_brain=lambda: _make_brain(
+            args.role, cfg, scope=str(state.get("agent_id") or "")))
     agent: Agent | None = None
     runner: AgentRunner | None = None
     heartbeat_task: asyncio.Task | None = None
@@ -268,7 +269,7 @@ async def run_worker(args: argparse.Namespace) -> int:
                                     cfg.paths.run_dir,
                                     cfg.paths.tmp_dir,
                                 ])
-        brain = _make_brain(args.role, cfg)
+        brain = _make_brain(args.role, cfg, scope=agent.id)
         runner = AgentRunner(sys_api, agent, brain, executor, config=cfg.agents,
                              logger=get_logger(f"agent.{work_id}"),
                              workspace=workspace_dir)
@@ -343,6 +344,7 @@ async def run_worker(args: argparse.Namespace) -> int:
             await unit.stop()
         except Exception:
             log.debug("unit transport stop failed", exc_info=True)
+        _close_context()
         log.info("worker exit: %s", work_id)
 
 
@@ -443,7 +445,50 @@ def _make_skill_renderer(cfg: Config):
     return render
 
 
-def _make_brain(role: str, cfg: Config):
+#: One SQLite context store per worker process (WAL + busy timeout), shared by
+#: every brain rebuild in this process.  ``None`` until first use.
+_CONTEXT_STORE: dict[str, Any] = {"store": None, "path": ""}
+
+
+def _context_store(cfg: Config):
+    """The process-wide agent-context store, or ``None`` when disabled."""
+    backend = str(getattr(cfg.agents, "context_backend", "sqlite") or "sqlite").lower()
+    if backend != "sqlite":
+        return None
+    configured = str(getattr(cfg.agents, "context_path", "") or "").strip()
+    path = Path(configured).expanduser() if configured else (
+        Path(cfg.paths.state_dir) / "agent-context.db")
+    if _CONTEXT_STORE["store"] is not None and _CONTEXT_STORE["path"] == str(path):
+        return _CONTEXT_STORE["store"]
+    try:
+        from ..agents.context import AgentContextStore
+        store = AgentContextStore(
+            path,
+            max_tokens=int(getattr(cfg.agents, "context_max_tokens", 20_000) or 20_000),
+            compact_at=float(getattr(cfg.agents, "context_compact_at", 0.75) or 0.75),
+            keep_tail=int(getattr(cfg.agents, "context_keep_tail", 6) or 6),
+        )
+    except Exception:  # noqa: BLE001 - context is an optimisation, not a gate
+        get_logger("worker").warning("agent context store unavailable; "
+                                     "continuing in memory", exc_info=True)
+        return None
+    _CONTEXT_STORE["store"] = store
+    _CONTEXT_STORE["path"] = str(path)
+    return store
+
+
+def _close_context() -> None:
+    store = _CONTEXT_STORE.get("store")
+    _CONTEXT_STORE["store"] = None
+    _CONTEXT_STORE["path"] = ""
+    if store is not None:
+        try:
+            store.close()
+        except Exception:  # noqa: BLE001
+            get_logger("worker").debug("context store close failed", exc_info=True)
+
+
+def _make_brain(role: str, cfg: Config, *, scope: str = ""):
     # A router/fallback configuration is meaningful even when the primary
     # provider is still the offline mock (e.g. only some roles use a real
     # model), so do not gate solely on the primary provider name.
@@ -457,7 +502,9 @@ def _make_brain(role: str, cfg: Config):
             provider = make_provider(cfg.llm)
             return LLMBrain(provider, role, max_steps=cfg.agents.max_steps,
                             skill_renderer=_make_skill_renderer(cfg),
-                            skill_max_tokens=_skill_token_budget(cfg))
+                            skill_max_tokens=_skill_token_budget(cfg),
+                            context_store=_context_store(cfg),
+                            context_scope=str(scope or ""))
         except Exception:
             get_logger("worker").exception("LLM brain unavailable; falling back to mock")
     return MockBrain(role, max_steps=cfg.agents.max_steps)

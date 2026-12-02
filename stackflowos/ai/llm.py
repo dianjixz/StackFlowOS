@@ -286,7 +286,9 @@ class LLMBrain:
     def __init__(self, provider: Any, role: str, *,
                  max_steps: int = 16,
                  skill_renderer: Any = None,
-                 skill_max_tokens: int = 0) -> None:
+                 skill_max_tokens: int = 0,
+                 context_store: Any = None,
+                 context_scope: str = "") -> None:
         self.provider = provider
         self.role = str(role)
         self.max_steps = int(max_steps)
@@ -301,6 +303,23 @@ class LLMBrain:
         self.skill_max_tokens = max(0, int(skill_max_tokens or 0))
         self._skills_cache: tuple[tuple, str] | None = None
         self._history: list[dict] = []
+        #: Durable conversation (SQLite) — see :mod:`stackflowos.agents.context`.
+        #: ``context_scope`` is the agent id; without both we behave exactly as
+        #: before (in-memory history only).
+        self.context_store = context_store
+        self.context_scope = str(context_scope or "")
+        self._compacting = False
+        if context_store is not None and self.context_scope:
+            try:
+                restored = context_store.load(self.context_scope)
+            except Exception:  # noqa: BLE001 - a bad DB must not stop the agent
+                _log.warning("could not restore context for %s",
+                             self.context_scope, exc_info=True)
+                restored = []
+            if restored:
+                self._history = restored
+                _log.info("agent %s resumed %d context messages",
+                          self.context_scope, len(restored))
         self._pending: Any = None
         self._pending_call_id: str | None = None
         self._board_sig = ""
@@ -390,10 +409,10 @@ class LLMBrain:
                                        suffix="…[结果已截断]")
         call_id = self._pending_call_id
         if call_id:
-            self._history.append({"role": "tool", "tool_call_id": call_id,
-                                  "content": text})
+            self._remember({"role": "tool", "tool_call_id": call_id,
+                            "content": text})
         else:
-            self._history.append({"role": "user", "content": f"工具结果：{text}"})
+            self._remember({"role": "user", "content": f"工具结果：{text}"})
         self._pending_call_id = None
         self._pending = None
 
@@ -407,7 +426,7 @@ class LLMBrain:
             content = json.dumps(record, ensure_ascii=False)
         else:
             content = _compact(reply, 600)
-        self._history.append({"role": "assistant", "content": content})
+        self._remember({"role": "assistant", "content": content})
 
     def _remember_native_action(self, action: Any, call: ToolCall,
                                 reply: str) -> None:
@@ -427,7 +446,69 @@ class LLMBrain:
                 },
             }],
         }
-        self._history.append(record)
+        self._remember(record)
+
+    # -- durable context ---------------------------------------------------
+    def _remember(self, message: dict) -> None:
+        """Append one message to the live history and to the durable store."""
+        self._history.append(message)
+        store, scope = self.context_store, self.context_scope
+        if store is None or not scope:
+            return
+        try:
+            store.append(scope, message)
+        except Exception:  # noqa: BLE001 - persistence is best effort
+            _log.debug("could not persist context message", exc_info=True)
+
+    async def _maybe_compact(self) -> None:
+        """Fold old turns into a model-written summary once the budget fills.
+
+        Without this, an agent that runs for hundreds of steps carries a
+        truncated transcript and re-reads the same files; with it, the durable
+        row history is untouched (audit) while the prompt keeps a summary plus
+        the newest turns.
+        """
+        store, scope = self.context_store, self.context_scope
+        if store is None or not scope or self._compacting:
+            return
+        try:
+            if not store.needs_compaction(scope):
+                return
+            live = store.load(scope)
+        except Exception:  # noqa: BLE001
+            _log.debug("context probe failed", exc_info=True)
+            return
+        if len(live) <= 2:
+            return
+        self._compacting = True
+        try:
+            text = await self._summarize(live)
+            if not text:
+                return
+            result = store.compact(scope, lambda _messages: text)
+            if result:
+                self._history = store.load(scope)
+                _log.info("agent %s compacted %d messages into %d chars",
+                          scope, result["folded"], len(result["summary"]))
+        except Exception:  # noqa: BLE001 - compaction is an optimisation
+            _log.warning("context compaction failed for %s", scope, exc_info=True)
+        finally:
+            self._compacting = False
+
+    async def _summarize(self, messages: list[dict]) -> str:
+        payload = json.dumps(messages, ensure_ascii=False, default=str)
+        if len(payload) > 60_000:
+            payload = payload[:60_000] + "…[已截断]"
+        request = [
+            {"role": "system", "content": "你是上下文压缩器，只输出摘要正文。"},
+            {"role": "user", "content": (
+                "把下面的代理执行记录压缩成一份进度摘要，供后续步骤接着干活。"
+                "必须保留：目标、已完成的动作与产出（文件路径/命令/结论）、"
+                "失败及其原因、未完成事项、后续步骤依赖的关键事实。"
+                "不要臆造没有出现过的内容；不超过 400 字。\n\n" + payload)},
+        ]
+        result = await complete(self.provider, request, role=self.role)
+        return (result.text or "").strip()
 
     def _trim(self) -> None:
         """Drop the oldest assistant/user pairs (index 0 holds the opening)."""
@@ -473,7 +554,7 @@ class LLMBrain:
         specs = tools_for(self.role)
         allowed = {spec.name for spec in specs} or set(TOOLS)
         if not self._history:
-            self._history.append({"role": "user", "content": (
+            self._remember({"role": "user", "content": (
                 f"当前状态（JSON）：\n{_compact_state(view)}\n\n"
                 f"{self._step_hint(view)}请给出下一步：调用一个工具，或 finish。"
                 "只输出一个 JSON 对象。")})
@@ -487,8 +568,9 @@ class LLMBrain:
             if self._history[-1]["role"] == "user":
                 self._history[-1]["content"] += "\n\n" + "\n".join(tail)
             else:
-                self._history.append({"role": "user",
-                                      "content": "\n".join(tail)})
+                self._remember({"role": "user",
+                                "content": "\n".join(tail)})
+        await self._maybe_compact()
         self._trim()
 
         legacy_tools = [{"name": spec.name, "description": spec.description,

@@ -48,6 +48,17 @@ Ctrl-C 会优雅关闭：先停 Agent 进程，再停失败域、聊天、传输
 可选 SQLite 后端（`storage.backend=sqlite`）把 eventlog/memory/counters 放进
 `state/stackflowos.db`（WAL + `user_version` 迁移）；projects/tasks 域仍是 JSON。
 
+**Agent 上下文库**：worker 的对话上下文（`agents.context_backend=sqlite`，默认开）
+单独落在 `state/agent-context.db`：
+
+- 一行一条消息（`scope` = agent id，append-only，便于审计谁在第几步看到了什么）；
+- 预算 `agents.context_max_tokens`（默认 20000，与 provider 用同一套 estimator）；
+- 超过 `context_compact_at`（默认 0.75）时，把较早的回合压成一条模型写的摘要，
+  保留最近 `context_keep_tail`（默认 6）条；被压缩的行不删除，只是从"活动区"移出；
+- worker 重启后自动续上该 agent 的上下文，不再从空历史开始；
+- 关掉：`agents.context_backend = "off"`（退化为只在内存里保留）；清空：
+  停 hub 与所有 worker 后删 `state/agent-context.db`。
+
 **备份**：推荐 `sfo backup`（默认 `state/backups/`，manifest+sha256），不要直接拷运行中的目录。
 **恢复**：`sfo restore <archive>`（目标非空需 `--force`，会先自动备份当前状态）。
 **导出**：`sfo export-events --format jsonl|csv --since <seq> --types approval.*`。
@@ -251,8 +262,11 @@ systemctl --user restart stackflowos-hub
   IPC 地址会按新路径重新分配（地址不是持久身份，`work_id` 才是）。
 - 如果改了 `transport.mode` 或 `web.port`，设置页会提示 `restart_required`。
 - 切换到 SQLite：先 `sfo storage-migrate --dry-run` 看差异，再
-  `sfo storage-migrate`；设置 `storage.backend = "sqlite"` 后重启 hub。
+  `sfo storage-migrate`（加 `--include-projects` 连项目/任务域一起搬）；
+  设置 `storage.backend = "sqlite"` 后重启 hub。
   JSON 文件仍保留（可回退），但事件序号以数据库水位为准。
+  目前会被接管的是 eventlog / memory / counters（+ 可选 projects）；agents.json、
+  chat.json、approvals.json、rules.json、leases 仍是 JSON，迁移是分阶段的。
 - 事件轮转由 `storage.eventlog_rotate_bytes / eventlog_rotate_keep` 控制；
   跨归档的 `since`/查询/SSE 续传会自动回放，不需要手工拼接。
 

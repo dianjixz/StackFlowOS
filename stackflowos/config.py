@@ -213,6 +213,19 @@ class AgentsCfg:
     #: How often a running worker reconciles its live config (models, limits)
     #: with the hub.  0 disables the poll.
     config_reload_s: float = 10.0
+    #: Per-agent conversation context.  ``sqlite`` persists every message an
+    #: agent sees in ``<state>/agent-context.db`` and compacts old turns into a
+    #: model-written summary, so a worker restart resumes instead of starting
+    #: blind.  ``off`` keeps the old in-memory-only behaviour.
+    context_backend: str = "sqlite"
+    #: Database file; empty means ``<state>/agent-context.db``.
+    context_path: str = ""
+    #: Conversation budget per agent (tokens, same estimator as providers).
+    context_max_tokens: int = 20_000
+    #: Compact once the live part crosses this fraction of the budget.
+    context_compact_at: float = 0.75
+    #: Newest turns kept verbatim when compacting.
+    context_keep_tail: int = 6
 
 
 @dataclass
@@ -797,6 +810,14 @@ def _validate_section(name: str, section: Any) -> None:
             raise ConfigError("agents.queue_max out of range")
         if section.config_reload_s < 0:
             raise ConfigError("agents.config_reload_s must be >= 0")
+        if str(section.context_backend).lower() not in ("off", "sqlite"):
+            raise ConfigError("agents.context_backend must be off|sqlite")
+        if not (512 <= int(section.context_max_tokens) <= 2_000_000):
+            raise ConfigError("agents.context_max_tokens out of range (512..2000000)")
+        if not (0.3 <= float(section.context_compact_at) <= 0.95):
+            raise ConfigError("agents.context_compact_at must be within 0.3..0.95")
+        if not (2 <= int(section.context_keep_tail) <= 100):
+            raise ConfigError("agents.context_keep_tail out of range (2..100)")
     elif name == "autonomy":
         _validate_autonomy(section)
     elif name == "skills":

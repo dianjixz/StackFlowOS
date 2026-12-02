@@ -214,6 +214,9 @@ cookie 签名密钥每个进程随机生成、只在内存；`config.web.users` 
   eventlog/memory/`state/counters`，`ProjectStore` 的 backend 只用于计数器；
 - JSON 与 SQLite **不双写**：切换要显式 `python -m stackflowos.storage.migrate`，
   迁移后两边会随写入继续分叉；backend 写失败会回退 JSON（WARNING）；
+- agent 上下文只保证"同一 agent id 的对话可续"，不保证跨 agent 共享；压缩摘要是
+  模型写的，可能丢细节（原文行仍在库里）；`agent-context.db` 与 `stackflowos.db`
+  是两个文件，跨库没有事务（上下文写入失败只记 warning，不阻断 agent）；
 - fencing token 是"尽力持久化"：磁盘只读/写满时 token 继续递增但不落盘，重启后
   可能重复；health 暴露 `fencing.persisted`/`persist_failures`；
 - 租约本体是 hub 进程内表，只有 TTL + 时钟偏移容忍 + fencing token + 可抢占，

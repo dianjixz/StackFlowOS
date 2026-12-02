@@ -425,3 +425,25 @@
 - 测试：`tests/test_operator_shell.py` 12 例（正常退出、非零退出、超时杀组、cwd 校验、
   密钥环境不继承、输出封顶、allow_shell 关闭、非法 timeout、env 过滤、clamp、
   端到端 prompt→tool→answer、目录里有 shell.exec）。
+
+### 17:35–18:20 Agent 上下文管理 + SQLite 上下文库
+- 事实核查：worker 的对话只在 `LLMBrain._history`（进程内存），`_trim()` 只会丢弃最旧消息，
+  既不落盘也不摘要——worker 崩溃/被杀/hub 重部署，agent 之前的每一步都归零；
+  `storage.backend=sqlite` 早已存在，但只接管 eventlog/memory/counters（+可选 projects）。
+- 新增 `stackflowos/agents/context.py::AgentContextStore`：
+  - append-only 行存储（`scope`=agent id，`kind`=message/summary，`message` 原始 dict，
+    `tokens`、`ts`、`up_to`），复用 `SqliteBackend`（WAL + busy timeout，多进程各自写自己的 scope）；
+  - `load()` 按预算取"摘要 + 未被压缩的消息"，用 provider 同一套 estimator；
+  - `compact()` 只追加一条 summary 行并记 `up_to`，**不删除**被折叠的消息（审计可读），
+    第二次压缩会把旧摘要链进新摘要；
+  - `needs_compaction()` / `stats()` / `health()`。
+- 接线：`LLMBrain(context_store=..., context_scope=agent_id)` 在 `__init__` 恢复历史，
+  `_remember()` 统一落库；`next_action()` 开头 `await _maybe_compact()`——超阈值就让模型写
+  一份进度摘要（目标/已完成与产出/失败原因/未完成/关键事实），然后按压缩后的历史继续。
+  配置新增 `agents.context_backend|context_path|context_max_tokens|context_compact_at|context_keep_tail`
+  并做范围校验；`units/worker.py` 每进程一个 store，worker 退出时关闭。
+- 测试：`tests/test_agent_context.py` 12 例（顺序/scope 隔离/预算取尾部/压缩与保留/
+  摘要链/无料可压/摘要失败不改历史/新进程续上/stats/health/消息落库/重启恢复/超预算触发压缩）；
+  全量 **1479 passed / 1 failed / 3 skipped**（红仍是 HEAD 就红的 `test_front_i18n`）。
+- 未做（分阶段）：agents.json / chat.json / approvals.json / rules.json / leases 仍为 JSON；
+  已具备的路径是 `storage.backend=sqlite` + `sfo storage-migrate [--include-projects]`。
