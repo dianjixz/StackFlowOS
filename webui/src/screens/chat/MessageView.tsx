@@ -14,6 +14,8 @@ import { Avatar } from '@astryxdesign/core/Avatar';
 import { Markdown } from '@astryxdesign/core/Markdown';
 import { Text } from '@astryxdesign/core/Text';
 import { Timestamp } from '@astryxdesign/core/Timestamp';
+import { Collapsible } from '@astryxdesign/core/Collapsible';
+import { HStack } from '@astryxdesign/core/Layout';
 import { t } from '../../i18n';
 import type { ChatMessage as ChatMessageData, ToolCall } from '../../state/store';
 
@@ -23,6 +25,25 @@ function toolStatus(value: unknown): 'complete' | 'running' | 'error' | undefine
   if (['error', 'failed', 'fail'].includes(state)) return 'error';
   if (['running', 'pending', 'started'].includes(state)) return 'running';
   return undefined;
+}
+
+/** Collapsed, secondary rendering of the model's reasoning. */
+function ThinkingBlock({ text }: { text: string }): ReactNode {
+  const thinking = String(text || '').trim();
+  if (!thinking) return null;
+  return (
+    <Collapsible
+      trigger={(
+        <HStack gap={1.5} align="center">
+          <Text size="xsm" color="secondary">{t('chat.thinking.title')}</Text>
+          <Text size="xsm" color="secondary">{t('chat.thinking.chars', { n: thinking.length })}</Text>
+        </HStack>
+      )}
+      defaultIsOpen={false}
+    >
+      <Text size="sm" color="secondary" maxLines={40}>{thinking}</Text>
+    </Collapsible>
+  );
 }
 
 function ToolCards({ calls }: { calls: ToolCall[] }): ReactNode {
@@ -41,6 +62,7 @@ function ToolCards({ calls }: { calls: ToolCall[] }): ReactNode {
 export function MessageView({ message }: { message: ChatMessageData }): ReactNode {
   const isUser = message.role === 'user';
   const tools = Array.isArray(message.meta?.tools) ? (message.meta.tools as ToolCall[]) : [];
+  const reasoning = String((message.meta as Record<string, unknown> | undefined)?.reasoning || '');
   return (
     <ChatMessage
       sender={isUser ? 'user' : 'assistant'}
@@ -51,6 +73,7 @@ export function MessageView({ message }: { message: ChatMessageData }): ReactNod
         />
       )}
     >
+      {!isUser ? <ThinkingBlock text={reasoning} /> : null}
       {tools.length > 0 ? <ToolCards calls={tools} /> : null}
       <ChatMessageBubble
         variant={isUser ? 'filled' : 'ghost'}
@@ -67,14 +90,17 @@ export function MessageView({ message }: { message: ChatMessageData }): ReactNod
 }
 
 /** The ephemeral assistant draft while tokens are still arriving. */
-export function StreamView({ text, steps }: { text: string; steps?: ToolCall[] }): ReactNode {
+export function StreamView({ text, steps, reasoning }:
+{ text: string; steps?: ToolCall[]; reasoning?: string }): ReactNode {
   const live = steps || [];
+  const thinking = String(reasoning || '').trim();
   return (
     <ChatMessage
       sender="assistant"
       avatar={<Avatar name={t('chat.assistant')} size="sm" />}
     >
       {live.length ? <ToolCards calls={live} /> : null}
+      <ThinkingBlock text={thinking} />
       <ChatMessageBubble
         variant="ghost"
         metadata={<ChatMessageMetadata footer={t('chat.stream.live')} />}

@@ -568,6 +568,7 @@ class BaseProvider:
         usage = Usage()
         calls: dict[int, dict] = {}
         text_parts: list[str] = []
+        reasoning_parts: list[str] = []
         async for delta in self._stream_deltas(
                 messages, tools, tool_choice=tool_choice, role=role,
                 project_id=project_id, prompt_estimate=prompt_estimate):
@@ -576,6 +577,10 @@ class BaseProvider:
                 chunk = str(delta.get("text") or "")
                 if chunk:
                     text_parts.append(chunk)
+            elif kind == "reasoning":
+                chunk = str(delta.get("text") or "")
+                if chunk:
+                    reasoning_parts.append(chunk)
             elif kind == "tool_call":
                 index = int(delta.get("index") or 0)
                 entry = calls.setdefault(
@@ -596,6 +601,7 @@ class BaseProvider:
                     delta.get("finish_reason") or "stop")
             await _maybe_await(on_delta(delta))
         result.text = "".join(text_parts)
+        result.reasoning = "".join(reasoning_parts)
         result.tool_calls = self._calls_from_fragments(calls)
         result.usage = self._fill_usage(usage, prompt_estimate, result.text)
         if result.tool_calls and result.finish_reason == "stop":
@@ -655,6 +661,10 @@ class BaseProvider:
                     raise value
                 delta = value
                 if delta.get("type") == "text":
+                    text_parts.append(str(delta.get("text") or ""))
+                elif delta.get("type") == "reasoning":
+                    # Reasoning is billed as completion output; count it in the
+                    # estimate so accounting does not under-report.
                     text_parts.append(str(delta.get("text") or ""))
                 elif delta.get("type") == "usage":
                     saw_usage = True
@@ -882,12 +892,15 @@ class OpenAICompatibleProvider(BaseProvider):
                 "LLM response is missing choices[0]") from exc
         message = choice.get("message") or {}
         text = _content_text(message.get("content"))
+        reasoning = _content_text(
+            message.get("reasoning_content") or message.get("reasoning")
+            or message.get("thinking"))
         tool_calls = [call for call in (
             ToolCall.from_openai(raw) for raw in message.get("tool_calls") or [])
             if call is not None]
         usage = Usage.from_dict(payload.get("usage"))
         return LLMResult(
-            text=text, tool_calls=tool_calls, usage=usage,
+            text=text, tool_calls=tool_calls, reasoning=reasoning, usage=usage,
             finish_reason=normalise_finish_reason(
                 choice.get("finish_reason"), has_tools=bool(tool_calls)),
             model=str(payload.get("model") or self.model),
@@ -905,6 +918,10 @@ class OpenAICompatibleProvider(BaseProvider):
             delta = choice.get("delta") or {}
             if not isinstance(delta, dict):
                 continue
+            reasoning = _content_text(
+                delta.get("reasoning_content") or delta.get("reasoning"))
+            if reasoning:
+                deltas.append({"type": "reasoning", "text": reasoning})
             text = _content_text(delta.get("content"))
             if text:
                 deltas.append({"type": "text", "text": text})
@@ -1069,18 +1086,22 @@ class AnthropicProvider(BaseProvider):
         if not isinstance(blocks, list):
             raise Unavailable("LLM response is missing content blocks")
         text_parts: list[str] = []
+        reasoning_parts: list[str] = []
         tool_calls: list[ToolCall] = []
         for block in blocks:
             if not isinstance(block, dict):
                 continue
             if block.get("type") == "text":
                 text_parts.append(str(block.get("text") or ""))
+            elif block.get("type") == "thinking":
+                reasoning_parts.append(str(block.get("thinking") or ""))
             elif block.get("type") == "tool_use":
                 call = ToolCall.from_anthropic(block)
                 if call is not None:
                     tool_calls.append(call)
         return LLMResult(
             text="".join(text_parts), tool_calls=tool_calls,
+            reasoning="".join(reasoning_parts),
             usage=Usage.from_dict(payload.get("usage")),
             finish_reason=normalise_finish_reason(
                 payload.get("stop_reason"), has_tools=bool(tool_calls)),
@@ -1110,6 +1131,9 @@ class AnthropicProvider(BaseProvider):
             if delta.get("type") == "text_delta":
                 deltas.append({"type": "text",
                                "text": str(delta.get("text") or "")})
+            elif delta.get("type") == "thinking_delta":
+                deltas.append({"type": "reasoning",
+                               "text": str(delta.get("thinking") or "")})
             elif delta.get("type") == "input_json_delta":
                 deltas.append({
                     "type": "tool_call",

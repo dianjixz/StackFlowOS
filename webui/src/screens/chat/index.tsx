@@ -169,6 +169,7 @@ export default function ChatScreen(_props: ScreenProps): ReactNode {
                   <StreamView
                     text={stream.text}
                     steps={stepsForView(chatSteps)}
+                    reasoning={stream.reasoning}
                   />
                 ) : null}
                 {!stream.active && chatSteps.length ? (

@@ -297,12 +297,22 @@ class ChatService:
         reply_id = _mid()
         await self._emit_delta(reply_id, "", role="assistant", typing=True)
         streamed: list[str] = []
+        thinking: list[str] = []
 
         async def on_delta(delta: dict) -> None:
-            if self._closed or delta.get("type") != "text":
+            if self._closed:
                 return
+            kind = str(delta.get("type") or "")
             chunk = str(delta.get("text") or "")
             if not chunk:
+                return
+            if kind == "reasoning":
+                # The model's thinking is a side channel: it renders collapsed
+                # and must never be counted as (or streamed as) the answer.
+                thinking.append(chunk)
+                await self._emit_delta(reply_id, chunk, role="reasoning")
+                return
+            if kind != "text":
                 return
             streamed.append(chunk)
             await self._emit_delta(reply_id, chunk, role="assistant")
@@ -332,6 +342,11 @@ class ChatService:
         meta: dict = {}
         if self._turn_steps:
             meta["tools"] = list(self._turn_steps)
+        reasoning_text = "".join(thinking).strip()
+        if reasoning_text:
+            # Keep it with the message so a refresh still shows what the model
+            # thought (collapsed, secondary style) instead of losing it.
+            meta["reasoning"] = _clip(reasoning_text, 8000)
         await self._append(ChatMessage(
             id=reply_id, role="assistant", text=answer, ts=_now_ms(),
             agent_id="agent-assistant", meta=meta,
@@ -1263,12 +1278,12 @@ class ChatService:
             if kind == "tool_call":
                 state["tool"] = True
                 return
-            if kind != "text" or state["tool"]:
+            if kind not in ("text", "reasoning") or state["tool"]:
                 return
             chunk = str((delta or {}).get("text") or "")
             if not chunk:
                 return
-            result = on_delta({"type": "text", "text": chunk})
+            result = on_delta({"type": kind, "text": chunk})
             if asyncio.iscoroutine(result):
                 await result
 

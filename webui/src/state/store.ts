@@ -195,6 +195,8 @@ export interface SfoConfig {
 export interface StreamState {
   active: boolean;
   text: string;
+  /** Provider reasoning of the turn in flight (collapsed side channel). */
+  reasoning: string;
   startedAt: number;
   messageId: string | null;
 }
@@ -260,7 +262,7 @@ const initialState: SfoState = {
   context: null,
   config: null,
   stats: {},
-  stream: { active: false, text: '', startedAt: 0, messageId: null },
+  stream: { active: false, text: '', reasoning: '', startedAt: 0, messageId: null },
   typing: false,
   chatSteps: [],
 };
@@ -461,8 +463,9 @@ export function resetStream(): void {
     deltaTimer = null;
   }
   deltaPending = '';
+  reasoningPending = '';
   setState({
-    stream: { active: false, text: '', startedAt: 0, messageId: null },
+    stream: { active: false, text: '', reasoning: '', startedAt: 0, messageId: null },
     typing: false,
     chatSteps: [],
   });
@@ -478,6 +481,7 @@ const DELTA_FLUSH_MS = 70;
 const MAX_CHAT_STEPS = 40;
 
 let deltaPending = '';
+let reasoningPending = '';
 let deltaMessageId: string | null = null;
 let deltaStartedAt = 0;
 let deltaTimer: number | null = null;
@@ -485,8 +489,10 @@ let deltaTimer: number | null = null;
 function flushDeltas(): void {
   deltaTimer = null;
   const text = deltaPending;
-  if (!text) return;
+  const reasoning = reasoningPending;
+  if (!text && !reasoning) return;
   deltaPending = '';
+  reasoningPending = '';
   const active = state.stream.active;
   setState({
     typing: false,
@@ -494,15 +500,18 @@ function flushDeltas(): void {
       active: true,
       startedAt: active ? state.stream.startedAt : (deltaStartedAt || Date.now()),
       text: (active ? state.stream.text : '') + text,
+      reasoning: (active ? state.stream.reasoning : '') + reasoning,
       messageId: active ? state.stream.messageId : deltaMessageId,
     },
   });
 }
 
-function queueDelta(text: string, messageId: string | null): void {
+function queueDelta(text: string, messageId: string | null,
+                    channel: 'text' | 'reasoning' = 'text'): void {
   if (!text) return;
-  if (!deltaPending) deltaStartedAt = Date.now();
-  deltaPending += text;
+  if (!deltaPending && !reasoningPending) deltaStartedAt = Date.now();
+  if (channel === 'reasoning') reasoningPending += text;
+  else deltaPending += text;
   if (messageId && deltaMessageId === null) deltaMessageId = messageId;
   if (deltaTimer === null) deltaTimer = window.setTimeout(flushDeltas, DELTA_FLUSH_MS);
 }
@@ -552,7 +561,8 @@ export function applyEvent(event: SfoEvent): void {
     }
     if (data.delta) {
       queueDelta(String(data.delta),
-                 (data.message_id || data.id || null) as string | null);
+                 (data.message_id || data.id || null) as string | null,
+                 data.role === 'reasoning' ? 'reasoning' : 'text');
       setState({ events: dedupeEvents([...state.events, event]), lastSeq: seq || state.lastSeq });
       return;
     }

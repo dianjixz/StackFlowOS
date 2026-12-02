@@ -548,3 +548,26 @@
   全量 **1512 passed / 1 failed / 3 skipped**（红仍是 `test_front_i18n`）。
 - 说明：工作树里同时有并行 agent 在改 `operator.max_tool_steps = 0 表示不限制`（config/chat/设置页文案），
   本次提交一并带上（全量测试已覆盖该分支）。
+
+### 19:00–19:20 对话助手接入 reasoning（思考过程，可折叠）
+- 诉求（operator）："接 reasoning_content/thinking delta 进 stream，用可折叠的次要样式显示。"
+- 事实核查：`ai/providers.py` 里**完全没有** reasoning 处理——DeepSeek 兼容网关在 delta 里发的
+  `reasoning_content` 被整段丢掉，非流式的 `message.reasoning_content` 也没有承载字段。
+- 改动：
+  - `ai/types.py`：`LLMResult.reasoning`（与 `text` 分开，`to_dict()` 带出）。
+  - `ai/providers.py`：OpenAI 兼容流式把 `reasoning_content`/`reasoning` 发成
+    `{"type":"reasoning"}` delta；非流式解析进 `LLMResult.reasoning`；Anthropic 的
+    `thinking_delta`/`thinking` block 同理；reasoning 计入补全 token 估算（网关按 completion 计费）。
+  - `session/chat.py`：`_step_stream()` 放行 reasoning delta（以前只放 text）；
+    `_reply()` 把它以 `chat.delta` 的 `role="reasoning"` 发出，正文只收 text；
+    并把整段思考写进助手消息 `meta.reasoning`（截断 8000 字），刷新后仍在。
+  - `store.ts`：`stream.reasoning` 独立字段 + `reasoningPending`（和正文共用 70ms 合并 flush，
+    避免又变成每 token 一次渲染）。
+  - `MessageView.tsx`：`ThinkingBlock` 用 Astryx `Collapsible` 渲染（默认折叠、次要色、
+    maxLines 40），流式与历史消息共用；i18n 中英各两键。
+- 验证：真网关（deepseek-flash）流式实测——收到 232 字符 reasoning delta 与 34 字符正文，
+  两者互不混淆（`result.reasoning` 232）；端到端测试确认 `chat.delta` 里 reasoning 与
+  assistant 两条通道分开、回答正文不含思考内容、`meta.reasoning` 落盘。
+  新增 `tests/test_reasoning_stream.py` 6 例；全量 **1518 passed / 1 failed / 3 skipped**
+  （红仍是 `test_front_i18n`）。
+- 待 operator：重启 hub（provider/chat 是 Python 侧）+ 硬刷（产物已重建，含「思考过程」）。

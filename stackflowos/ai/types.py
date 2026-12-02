@@ -199,6 +199,9 @@ class LLMResult:
 
     text: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
+    #: Provider reasoning ("thinking") content, kept out of ``text`` so it can be
+    #: shown as a collapsible side channel and never re-sent as the answer.
+    reasoning: str = ""
     usage: Usage = field(default_factory=Usage)
     finish_reason: str = "stop"
     model: str = ""
@@ -218,6 +221,7 @@ class LLMResult:
     def to_dict(self) -> dict:
         return {
             "text": self.text,
+            "reasoning": self.reasoning,
             "tool_calls": [
                 (coerce_tool_call(call).to_dict()
                  if coerce_tool_call(call) is not None else call)
