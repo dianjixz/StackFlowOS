@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from ..errors import BadRequest, SfoError
+from ..ai.providers import openai_tool_schemas
 from ..util.logging import get_logger
 from ..util.redact import is_secret_key, redact_text
 
@@ -100,8 +101,9 @@ OPERATOR_TOOLS: dict[str, OperatorTool] = {
         "agent.kill", "agent.kill", "终止 Agent", {"agent_id": "string"}),
     "unit.list": OperatorTool(
         "unit.list", "data.read",
-        "列出单元进程（sys/service/worker 全都在内，例如 pi.0、mcp.0）",
-        {"kind": "string?", "project_id": "string?"}),
+        "列出单元进程（sys/service/worker 全在内）。kind 如 pi/sys/llm/store；"
+        "tier 是 system/service/worker；两者可混用",
+        {"kind": "string?", "tier": "string?", "project_id": "string?"}),
     "unit.kill": OperatorTool(
         "unit.kill", "unit.control", "终止一个单元", {"work_id": "string"}),
     "approval.list": OperatorTool(
@@ -185,6 +187,25 @@ ALIASES: dict[str, str] = {
     "autonomy.policy": "autonomy.configure",
     "autonomy.set": "autonomy.configure",
 }
+
+
+def native_tool_schemas() -> list[dict]:
+    """OpenAI-style ``tools`` array for the whole operator catalogue.
+
+    Same specs as :func:`catalog_text`, so a model with native function calling
+    sees exactly the tools the JSON protocol advertises.  Names go through
+    ``provider_tool_name`` (``unit.list`` -> ``unit_list``); callers map the
+    reply back with ``internal_tool_name``.
+    """
+    return openai_tool_schemas([
+        {"name": spec.name, "description": spec.description, "args": spec.args}
+        for spec in OPERATOR_TOOLS.values()
+    ])
+
+
+def tool_names() -> frozenset[str]:
+    """Every name a model may legally emit, aliases included."""
+    return frozenset(OPERATOR_TOOLS) | frozenset(ALIASES)
 
 
 def catalog_text() -> str:
@@ -651,6 +672,16 @@ class OperatorTools:
         workers keep the project-scoped ``unit.list`` sys action.
         """
         kind = str(args.get("kind") or "")
+        tier = str(args.get("tier") or "")
+        # ``service`` is a tier, not a kind: a model that passes it to ``kind``
+        # used to get an empty list and conclude the units were gone.  Treat a
+        # tier word in either slot as a tier filter.
+        tiers = ("system", "service", "worker")
+        if kind in tiers:
+            kind, tier = "", tier or kind
+        filters = {"kind": kind, "tier": tier,
+                   "project_id": args.get("project_id")}
+        filters = {key: value for key, value in filters.items() if value}
         project_id = args.get("project_id")
         # The control plane keeps the effective state (manual disable/drain
         # overlays included); without it a disabled ``pi.0`` would still read
@@ -660,6 +691,8 @@ class OperatorTools:
         units = []
         for card in self.app.unit_cards():
             if kind and str(card.get("kind") or "") != kind:
+                continue
+            if tier and str(card.get("tier") or "worker") != tier:
                 continue
             if project_id is not None and \
                     str(card.get("project_id") or "") != str(project_id):
@@ -674,7 +707,7 @@ class OperatorTools:
                 if state:
                     unit["state"] = state
             units.append(unit)
-        return {"units": units}
+        return {"units": units, "filters": filters}
 
     async def _unit_kill(self, args: dict) -> dict:
         return await self.app.kill_unit(str(args.get("work_id") or ""))

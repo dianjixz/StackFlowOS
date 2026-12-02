@@ -231,9 +231,16 @@ def _tool_parts(tool: Any) -> tuple[str, str, dict]:
         properties: dict[str, dict] = {}
         required: list[str] = []
         for arg_name, kind in raw_args.items():
+            # ``"string?"`` marks an optional argument: it still gets a type
+            # but must not land in ``required``, or the model has to invent
+            # values for arguments the tool can derive itself.
+            text = str(kind or "string").strip()
+            optional = text.endswith("?")
+            base = text[:-1] if optional else text
             properties[str(arg_name)] = {
-                "type": _JSON_TYPES.get(str(kind).lower(), "string")}
-            required.append(str(arg_name))
+                "type": _JSON_TYPES.get(base.lower(), "string")}
+            if not optional:
+                required.append(str(arg_name))
         parameters = {"type": "object", "properties": properties}
         if required:
             parameters["required"] = required

@@ -496,6 +496,19 @@ class ApprovalRequest:
 结果截断后入流。它可以 `approval.decide`（含 `approval.allow` / `approval.deny`
 别名），也可以删除项目、改配置、写规则。
 
+**它是 agent loop，不是一次性问答**（`session/chat.py::_agent_loop`）：
+决定 → 调一个/一批 operator 工具 → 把结果回灌 → 再决定，直到给出结论。
+
+* 回灌内容 = 渲染后的中文摘要 + 结构化 `data`，单条上限 6000 字符（超出标注截断）；
+* 上限 `MAX_CHAT_STEPS=6` 步、单轮 `CHAT_LOOP_BUDGET_S=240s`；模型连续两次发出
+  同一个调用（同工具同参数）就停，而不是把 6 步烧完；
+* 每步写一条 `chat.step` 事件（工具名/参数摘要/ok），工具本身仍写
+  `operator.action`——所以「助手做过什么」可以从事件流重放；
+* provider 支持原生 tool_calls 时用 `operator.native_tool_schemas()`（OpenAI 风格，
+  `unit.list` → `unit_list`，`string?` 记为可选参数）；不支持时退回旧的
+  `{"tool":…}` JSON 协议，工具结果以「工具结果：」消息回灌；
+* 步数用尽时如实说「用满了 N 步」，不假装完成。
+
 边界：
 * 工人 Agent 仍然走 `approval.request`，助手身份不能替它们自动放行工作动作；
 * 助手没有 `shell.exec`，文件读取被限制在项目 workspace 内，不能碰宿主任意路径；
@@ -648,7 +661,8 @@ class Brain(Protocol):
   `{"tool":"fs.write","args":{...}}` / `{"finish":{"summary":"..."}}`。
   用 stdlib `urllib`，不引入第三方依赖。
 * 助手对话：provider=mock 时用规则意图（查状态/建项目/派工/审批提示）；
-  provider=openai 时走模型，但工具仍受审批约束。
+  provider=openai 时不限一轮，而是原生 tool_calls 的多步循环（§6.4），
+  工具走 operator 目录：不进审批队列，但每次调用都写 `operator.action`。
 
 ### 8.5 Agent 对话（per-agent conversation）
 

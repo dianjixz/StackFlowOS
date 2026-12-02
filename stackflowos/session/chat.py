@@ -30,10 +30,22 @@ from ..kernel import Context
 from ..units.control import ONLINE_STATES, PROBLEM_STATES
 from ..util.jsonio import read_json, write_json
 from ..util.logging import get_logger
-from ..ai.llm import attach_runtime, complete
-from .operator import catalog_text
+from ..ai.llm import attach_runtime, complete, supports_native_tools
+from ..ai.providers import internal_tool_name, provider_tool_name
+from ..ai.types import ToolCall, coerce_tool_calls
+from .operator import catalog_text, native_tool_schemas, tool_names
 
 MAX_HISTORY = 200
+
+#: Tool steps one assistant turn may take before it must answer.
+#: A real agent needs a few hops (look, fix, verify); an unbounded loop would
+#: hold the chat turn (and the operator's attention) forever.
+MAX_CHAT_STEPS = 6
+#: Wall-clock budget for the whole turn; each provider call has its own timeout,
+#: this only stops a slow model from stacking six of them.
+CHAT_LOOP_BUDGET_S = 240.0
+#: Upper bound on one tool result fed back to the model (chars).
+TOOL_RESULT_CHARS = 6000
 
 #: Deterministic intents (status/projects/approvals/help) are *lookups*.  A
 #: long instruction can mention 状态/进度 in passing ("得靠读状态摘要…"), and
@@ -127,6 +139,17 @@ def _clip(text: str, limit: int) -> str:
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def _short_args(args: Any, limit: int = 120) -> dict:
+    """Model-supplied arguments, clipped for the ``chat.step`` event."""
+    out: dict[str, Any] = {}
+    for key, value in (args or {}).items():
+        if isinstance(value, (int, float, bool)) or value is None:
+            out[str(key)] = value
+        else:
+            out[str(key)] = _clip(str(value), limit)
+    return out
 
 
 def _mid() -> str:
@@ -259,6 +282,10 @@ class ChatService:
             remaining = answer[len(streamed_text):]
             if remaining:
                 await self._stream(remaining, reply_id)
+        elif streamed_text and streamed_text.endswith(answer):
+            # A tool step streamed its preamble before the final answer: the
+            # bubble already ends with ``answer``, replaying it would double it.
+            return
         else:
             await self._stream(answer, reply_id)
         await self._append(ChatMessage(
@@ -927,6 +954,12 @@ class ChatService:
         }
 
     async def _llm_reply(self, text: str, *, on_delta: Any = None) -> str:
+        """Model-backed turn: one agent loop, not one blind tool call.
+
+        ``on_delta`` is accepted for the caller's sake but not forwarded to the
+        provider; see :meth:`_agent_loop` for why.  The final answer is still
+        streamed in chunks by :meth:`_reply`.
+        """
         try:
             snap = self.app.snapshot()
         except Exception:
@@ -958,32 +991,228 @@ class ChatService:
             + "\n\n实时状态（JSON，只包含聊天需要的摘要）："
             + json.dumps(self._chat_context(snap), ensure_ascii=False)
         )
+        native = supports_native_tools(self.provider)
+        if native:
+            tool_rule = (
+                "需要操作时直接调用工具；可以连续调用多个，每一步都能看到工具返回。"
+                "拿到结果后自己判断下一步，直到能给操作员一个结论。"
+                "不要编造工具名，也不要用“操作完成”掩盖失败。")
+        else:
+            tool_rule = (
+                "用户通过对话下达指令；需要操作时只输出一个 JSON 对象："
+                '{"tool":"工具名","args":{...}}。不要请求审批、不要输出多个 JSON、'
+                "不要编造工具名。工具结果会以「工具结果：」消息回给你，"
+                "你可以据此继续输出下一个 JSON，或直接用中文作答。")
+        system = (
+            "你是 StackFlowOS 的系统助手，也是操作员的代理，拥有系统管理权限。"
+            "你可以看到最近对话历史和实时系统状态；回答要延续上下文，"
+            "引用之前说过的项目/任务时先核对实时状态。"
+            + tool_rule
+            + "不需要操作时直接用中文回答，简洁、具体，"
+            "不要编造状态里没有的事实。若用户要求做某件事而你没有对应工具，"
+            "直接说明做不到，并给出最接近的可执行选项。工具参数类型必须符合"
+            "目录标注（例如 priority 是整数 0..3）；参数错误会被拒绝，"
+            "如实转述错误，不要用“操作完成”掩盖。\n"
+            "关于你自己过去做过什么：历史里以「操作失败：」「处理失败：」"
+            "「这个操作没做成：」「我这边出了点问题：」开头的内容是系统回显，"
+            "按真实结果对待，不要否认、也不要改口说成「我自己编的」；除此之外的"
+            "历史叙述都不能当证据，拿不准就说「我记不清」，不要补写自白。"
+            "系统状态数字只能来自本轮注入的实时状态或本轮工具返回，"
+            "不要复述历史消息里的旧数字。\n"
+            "项目 agents 与系统 units 是两套名册：`agents` 只有在项目里干活的工人；"
+            "系统级服务（sys.0、llm.0、mcp.0、pi.0 等）只出现在 `units.list` 里，"
+            "其 `project_id` 为 null。worker 层为 0 只表示没有项目工人在跑，"
+            "不等于系统里没有进程。问某个服务/进程（例如 pi agent）在不在时，"
+            "先看本轮注入的 `units.list` 或实调 unit.list，用 unit_id 回答，"
+            "不要拿项目 agents 名册当答案。\n\n"
+            + catalog_text()
+            + "\n\n实时状态（JSON，只包含聊天需要的摘要）："
+            + json.dumps(self._chat_context(snap), ensure_ascii=False)
+        )
         messages = [{"role": "system", "content": system}]
         history = self._prompt_history()
         if not history or history[-1].get("role") != "user" or \
                 history[-1].get("content") != text:
             history.append({"role": "user", "content": text})
         messages.extend(history)
-        result = await complete(self.provider, messages, role="assistant",
-                                on_delta=on_delta)
-        raw = result.text or ""
-        action = _parse_action(raw)
-        if action:
-            runner = getattr(self.app, "operator_tool", None) or \
-                getattr(self.app, "assistant_tool", None)
-            if runner is not None:
-                # No auto-filled confirm here: the model must supply it
-                # explicitly, otherwise the operator layer refuses loudly.
-                result = await runner(action["tool"], action.get("args") or {},
-                                      subject="chat")
-                if result.get("ok"):
-                    return self._explain_tool_result(
-                        action["tool"], result.get("data") or {})
-                if result.get("code") == "UNKNOWN_TOOL":
-                    return ("我这边没有这个操作工具。可以让我管理项目、任务、"
-                            "Agent、审批、规则和系统配置。")
-                return f"操作失败：{result.get('error') or '未知错误'}"
-        return raw.strip() or self._fallback_text(text)
+        return await self._agent_loop(messages, text=text, native=native,
+                                      on_delta=on_delta)
+
+    # -- the assistant as a real agent -----------------------------------
+    def _loop_max_steps(self) -> int:
+        """Steps allowed per turn (``chat.max_steps`` when someone sets it)."""
+        try:
+            value = int(getattr(self, "max_steps", MAX_CHAT_STEPS))
+        except (TypeError, ValueError):
+            value = MAX_CHAT_STEPS
+        return max(1, min(24, value))
+
+    def _operator_runner(self) -> Any:
+        return (getattr(self.app, "operator_tool", None)
+                or getattr(self.app, "assistant_tool", None))
+
+    async def _agent_loop(self, messages: list[dict], *, text: str,
+                          native: bool, on_delta: Any = None) -> str:
+        """Decide → call tool → observe → decide, until the model answers.
+
+        One turn used to allow exactly one tool call, so "先查 t-18 为什么阻塞，
+        再把它解阻塞" was impossible: the model had to guess the answer from the
+        snapshot.  The loop is bounded twice (``max_steps`` and a wall-clock
+        budget) and stops when the model repeats the same call, which is what a
+        stuck agent looks like from the outside.
+
+        ``on_delta`` is forwarded per step, but text stops flowing through it as
+        soon as the step emits a ``tool_call`` delta: an intermediate "我查一下"
+        is useful feedback, the argument stream that follows is noise.  The
+        final answer is appended afterwards, and :meth:`_reply` does not replay
+        text the bubble already ends with.
+        """
+        runner = self._operator_runner()
+        if runner is None:
+            result = await complete(self.provider, messages, role="assistant")
+            return (result.text or "").strip() or self._fallback_text(text)
+        tools = native_tool_schemas() if native else None
+        known = tool_names()
+        limit = self._loop_max_steps()
+        deadline = time.monotonic() + CHAT_LOOP_BUDGET_S
+        last_signature: tuple | None = None
+        last_summary = ""
+        for step in range(1, limit + 1):
+            if self._closed:
+                return last_summary or "（会话已关闭）"
+            if time.monotonic() > deadline:
+                return (last_summary
+                        or "（本轮超过了时间预算，先停下；已做的操作都在事件流里。）")
+            result = await complete(self.provider, messages, tools=tools,
+                                    role="assistant",
+                                    on_delta=self._step_stream(on_delta))
+            raw = (result.text or "").strip()
+            calls = coerce_tool_calls(result.tool_calls)
+            if calls:
+                plan = []
+                for index, call in enumerate(calls):
+                    name = internal_tool_name(call.name, known)
+                    args = call.arguments if isinstance(call.arguments, dict) else {}
+                    plan.append((call, call.id or f"call-{step}-{index}", name, args))
+                signature = tuple((name, json.dumps(args, sort_keys=True,
+                                                    ensure_ascii=False, default=str))
+                                  for _call, _rid, name, args in plan)
+                if signature == last_signature:
+                    return self._repeat_notice(last_summary)
+                last_signature = signature
+                messages.append({"role": "assistant", "content": raw or "",
+                                 "tool_calls": [
+                                     {"id": rid, "type": "function",
+                                      "function": {
+                                          "name": provider_tool_name(call.name),
+                                          "arguments": json.dumps(args,
+                                                                  ensure_ascii=False,
+                                                                  default=str)}}
+                                     for call, rid, _name, args in plan]})
+                for _call, rid, name, args in plan:
+                    content, last_summary = await self._run_tool(
+                        runner, name, args, step)
+                    messages.append({"role": "tool", "tool_call_id": rid,
+                                     "content": content})
+                continue
+            action = _parse_action(raw)
+            if action:
+                name = str(action.get("tool") or "")
+                args = action.get("args") if isinstance(action.get("args"), dict) else {}
+                signature = ((name, json.dumps(args, sort_keys=True,
+                                               ensure_ascii=False, default=str)),)
+                if signature == last_signature:
+                    return self._repeat_notice(last_summary)
+                last_signature = signature
+                messages.append({"role": "assistant", "content": raw})
+                content, last_summary = await self._run_tool(
+                    runner, name, args, step)
+                # Legacy providers have no ``tool`` role: keep the historical
+                # "工具结果" user message so their prompt contract still holds.
+                messages.append({"role": "user", "content": f"工具结果：{content}"})
+                continue
+            return raw or self._fallback_text(text)
+        return (f"我用满了 {limit} 步工具调用，先停在这里，避免把一次对话变成"
+                "跑不完的任务。每一步都写进了事件流（operator.action）；"
+                "如果还差最后一步，直接说「继续」我就接着做。"
+                + (f"\n上一步的结果：{_clip(last_summary, 400)}"
+                   if last_summary else ""))
+
+    @staticmethod
+    def _step_stream(on_delta: Any) -> Any:
+        """Wrap ``on_delta`` so one step's text streams and its tool args do not.
+
+        The provider emits ``text`` and ``tool_call`` deltas interleaved; once a
+        tool call starts, the remaining text belongs to the call, not to the
+        operator's answer.  A fresh wrapper per step resets that flag.
+        """
+        if on_delta is None:
+            return None
+        state = {"tool": False}
+
+        async def forward(delta: dict) -> None:
+            kind = str((delta or {}).get("type") or "")
+            if kind == "tool_call":
+                state["tool"] = True
+                return
+            if kind != "text" or state["tool"]:
+                return
+            chunk = str((delta or {}).get("text") or "")
+            if not chunk:
+                return
+            result = on_delta({"type": "text", "text": chunk})
+            if asyncio.iscoroutine(result):
+                await result
+
+        return forward
+
+    @staticmethod
+    def _repeat_notice(summary: str) -> str:
+        notice = "模型在重复同一个调用，我停下了（重复执行不会带来新信息）。"
+        return f"{summary}\n\n{notice}" if summary else notice
+
+    async def _run_tool(self, runner: Any, name: str, args: dict,
+                        step: int) -> tuple[str, str]:
+        """Execute one operator tool and build the text the model reads next."""
+        try:
+            outcome = await runner(name, dict(args or {}), subject="chat")
+        except Exception as exc:  # noqa: BLE001 - a tool must not kill the turn
+            self.log.exception("operator tool %s raised", name)
+            outcome = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        if not isinstance(outcome, dict):
+            outcome = {"ok": False, "error": "工具返回了非对象结果"}
+        ok = bool(outcome.get("ok"))
+        if ok:
+            summary = self._explain_tool_result(name, outcome.get("data") or {})
+        else:
+            summary = f"操作失败：{outcome.get('error') or '未知错误'}"
+        await self._emit_step(step, name, args, ok, summary)
+        payload: dict[str, Any] = {"ok": ok, "result": summary}
+        if not ok:
+            payload["error"] = str(outcome.get("error") or "")
+            if outcome.get("code"):
+                payload["code"] = str(outcome["code"])
+            supported = outcome.get("supported")
+            if supported:
+                payload["supported_tools"] = list(supported)
+        elif outcome.get("data"):
+            payload["data"] = outcome["data"]
+        text = json.dumps(payload, ensure_ascii=False, default=str)
+        if len(text) > TOOL_RESULT_CHARS:
+            text = (text[:TOOL_RESULT_CHARS]
+                    + "…[结果已截断；需要细节就再查一次并缩小范围]")
+        return text, summary
+
+    async def _emit_step(self, step: int, tool: str, args: dict, ok: bool,
+                         summary: str) -> None:
+        try:
+            self.eventlog.append("chat.step", {
+                "step": step, "tool": tool, "ok": ok,
+                "args": _short_args(args),
+                "summary": _clip(str(summary or ""), 200),
+            }, source="sys")
+        except Exception:  # noqa: BLE001 - telemetry must not break the loop
+            self.log.debug("chat step emit failed", exc_info=True)
 
     def _explain_tool_result(self, tool: str, data: dict) -> str:
         if tool in ("project.delete", "project.remove", "project.purge"):
@@ -1072,8 +1301,11 @@ class ChatService:
                 f"{a.get('role')}[{a.get('status')}]" for a in agents[:20])
         if tool == "unit.list":
             units = data.get("units") or []
+            filters = data.get("filters") or {}
+            scope = " ".join(f"{key}={value}" for key, value in filters.items())
+            prefix = f"（筛选 {scope}）" if scope else ""
             if not units:
-                return "在线单元 0 个。"
+                return f"没有匹配的单元。{prefix}"
             parts = []
             for unit in units[:24]:
                 state = str(unit.get("state") or unit.get("status") or "?")
@@ -1084,7 +1316,7 @@ class ChatService:
                 if reason:
                     item += f"（{reason}）"
                 parts.append(item)
-            return f"在线单元 {len(units)} 个：" + "、".join(parts)
+            return f"在线单元 {len(units)} 个{prefix}：" + "、".join(parts)
         if tool == "rule.list":
             return f"规则 {len(data.get('rules') or [])} 条。"
         if tool == "llm.test":

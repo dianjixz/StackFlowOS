@@ -358,3 +358,34 @@
 - 待 operator 执行：`systemctl --user restart stackflowos-hub.service`。
 - 补记（17:48）：operator `unit.list` 现在叠加控制面有效状态（`unit_control.state_of`），
   手工 disable 的服务不会再被当成 ready；补一例测试（`sync_state("pi.0","disabled")` → 输出 `disabled`）。
+
+### 15:20–15:50 对话助手接上 agent loop（不再是"一问一次工具"的残缺形态）
+- 起因：operator 问「stackflow 到底有没有 agent loop」。核查结论：**工人有** loader
+  （`agents/runner.py::run` 的 `while True`，生产事件流里 144 条 `agent.step`，
+  单个 agent 最多 38 步），**对话助手没有**——`session/chat.py::_llm_reply` 一次
+  `complete()`、最多解析一个 JSON 动作、执行一次就渲染。所以"先查再修再验"这类
+  诉求根本做不到，上一轮"看不见 pi"也有这个成分。
+- 改动：
+  - `chat.py`：新增 `_agent_loop()`（决定→调工具→回灌→再决定），**原生 tool_calls
+    优先**、旧 JSON 协议兜底；一批多个 tool_call 顺序执行；工具结果 = 渲染摘要 +
+    `data`（上限 6000 字符）；每步写 `chat.step` 事件。
+  - 三个上限：`MAX_CHAT_STEPS=6`、`CHAT_LOOP_BUDGET_S=240s`、**同调用重复即停**
+    （同工具同参数第二次出现就返回上一步结果 + 说明，模拟"卡住的 agent"，而不是把
+    步数烧完）；步数用尽如实说"用满了 N 步"。
+  - `operator.py`：新增 `native_tool_schemas()`（整本封闭目录 → OpenAI schema）、
+    `tool_names()`；`unit.list` 增加 `tier` 参数并在 `kind` 收到 tier 词
+    （system/service/worker）时按 tier 过滤 —— 真实模型第一轮就撞到这个坑：
+    `kind=service` 返回空，它据此怀疑整张单元表。
+  - `ai/providers.py::_tool_parts`：`"string?"` 记为**可选**参数（以前全部塞进
+    `required`，模型只能瞎编）。顺手清掉 `docs/architecture.md` §8 里
+    "助手工具仍受审批约束"这句与 §6.4 矛盾的旧话。
+  - 流式：`_agent_loop` 按步转发 text delta，一旦该步出现 `tool_call` delta 就停
+    （中间"我查一下"是有效反馈，后面的参数流是噪音）；`_reply` 增加后缀判断，
+    避免把已经流过的最终答案再补一遍。
+- 验证：新增 `tests/test_chat_agent_loop.py` 11 例（多步、批量、未知工具自纠、
+  卡住即停、步数上限、工具失败可观测、legacy JSON 协议、无 operator 时退化、
+  schema 线名/可选参数、tier 词、空筛选文案）；全量 **1451 passed / 1 failed /
+  3 skipped**（仍是 HEAD 上就红的 `test_front_i18n`）。
+  真模型（deepseek-flash，原生 tools）实测：一轮 2–3 步、4 次工具调用，
+  且模型自己发现了 `kind=service` 返回 0 的 bug（已修）。
+- 待 operator 执行：`systemctl --user restart stackflowos-hub.service`。
