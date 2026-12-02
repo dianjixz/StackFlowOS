@@ -39,6 +39,9 @@ class PiStreamRenderingTest(unittest.TestCase):
         self.assertRegex(self.hook, r"const DELTA_FLUSH_MS\s*=\s*\d+")
         self.assertRegex(self.hook, r"const MAX_PENDING_EVENTS\s*=\s*\d+")
         self.assertIn("pending.current.push(...fresh)", self.hook)
+        self.assertIn("consumePiEvents(", self.hook)
+        self.assertIn("events, projectId, eventCursor.current", self.hook)
+        self.assertNotIn("seen.current = new Set()", self.hook)
         self.assertIn("window.setTimeout", self.hook)
         self.assertIn("window.clearTimeout", self.hook)
 
@@ -53,7 +56,11 @@ class PiStreamRenderingTest(unittest.TestCase):
         # A settle must flush immediately so the final message is never delayed
         # by the coalescing window.
         self.assertIn("if (settled || pending.current.length >= MAX_PENDING_EVENTS)", self.hook)
-        self.assertIn("void refresh();", self.hook)
+        self.assertIn("coreRefresher.current?.schedule();", self.hook)
+        self.assertIn("SETTLE_REFRESH_MS", self.hook)
+        self.assertNotIn("void refresh()", self.hook.split(
+            "if (batch.some((event) => event.type === 'pi.settled'))", 1
+        )[1].split("}, [", 1)[0])
 
     def test_finished_messages_are_memoised(self) -> None:
         self.assertRegex(self.screen, r"const MessageRow = memo\(")

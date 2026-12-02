@@ -8,6 +8,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "build:assets": "vite build --outDir ../stackflowos/webassets --emptyOutDir",
+    "test": "node --experimental-strip-types --test tests/pi-event-window.test.mjs",
     "preview": "vite preview",
     "typecheck": "tsc -b --noEmit",
     "shot": "node scripts/shot.mjs"

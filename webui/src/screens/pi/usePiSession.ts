@@ -15,6 +15,11 @@ import { ApiError, isUnsupported, request } from '../../api/client';
 import { useStore, type SfoEvent, type SfoState } from '../../state/store';
 import { toastError } from '../../ui/toast';
 import {
+  consumePiEvents,
+  createCoalescedRefresh,
+  createPiEventCursor,
+} from './eventWindow.mjs';
+import {
   emptyDraft,
   foldEvent,
   normalizeMessages,
@@ -36,6 +41,8 @@ const qs = (projectId: string): string => `?project_id=${encodeURIComponent(proj
 const DELTA_FLUSH_MS = 90;
 /** Flush early when this many deltas pile up (a burst must not be delayed). */
 const MAX_PENDING_EVENTS = 400;
+/** One trailing reconcile per burst of `pi.settled` events. */
+const SETTLE_REFRESH_MS = 150;
 
 interface PiResponse<T = Record<string, unknown>> {
   project_id: string;
@@ -83,30 +90,81 @@ export function usePiSession(projectId: string): PiSessionApi {
   const [models, setModels] = useState<PiModelOption[]>([]);
   const [uiRequests, setUiRequests] = useState<PiUiRequest[]>([]);
   const [status, setStatus] = useState<PiStatus | null>(null);
-  const seen = useRef<Set<string>>(new Set());
+  const eventCursor = useRef(createPiEventCursor());
   // Buffered pi.* events, flushed on a timer instead of one render per delta.
   const pending = useRef<SfoEvent[]>([]);
   const flushTimer = useRef<number | null>(null);
+  const activeProject = useRef(projectId);
+  const fullRefreshInFlight = useRef<{
+    projectId: string;
+    promise: Promise<void>;
+  } | null>(null);
+  const coreRefresher = useRef<ReturnType<typeof createCoalescedRefresh> | null>(null);
 
   const refresh = useCallback(async (): Promise<void> => {
-    if (!projectId) return;
+    const requestedProject = projectId;
+    if (!requestedProject) return;
+    const existing = fullRefreshInFlight.current;
+    if (existing?.projectId === requestedProject) return existing.promise;
+    const promise = (async (): Promise<void> => {
+      try {
+        const [state, thread, modelList, runtime] = await Promise.all([
+          request<PiResponse>(`/api/pi/state${qs(requestedProject)}`),
+          request<PiResponse<{ messages?: unknown }>>(`/api/pi/thread${qs(requestedProject)}`),
+          request<PiResponse<{ models?: unknown }>>(`/api/pi/models${qs(requestedProject)}`),
+          request<PiStatus>('/api/pi/status'),
+        ]);
+        if (activeProject.current !== requestedProject) return;
+        const stateData = (state.data || {}) as Record<string, unknown>;
+        setSession(stateData);
+        setMessages(normalizeMessages(thread.data?.messages));
+        setModels(normalizeModels(modelList.data?.models));
+        setBusy(Boolean(stateData.isStreaming));
+        setStatus(runtime);
+        setDisabled(false);
+        setUnsupported(false);
+        setError('');
+      } catch (err) {
+        if (activeProject.current !== requestedProject) return;
+        if (isUnsupported(err)) {
+          setUnsupported(true);
+        } else if (err instanceof ApiError && err.status === 409) {
+          setDisabled(true);
+        } else {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (activeProject.current === requestedProject) setLoading(false);
+      }
+    })();
+    fullRefreshInFlight.current = { projectId: requestedProject, promise };
     try {
-      const [state, thread, modelList, runtime] = await Promise.all([
-        request<PiResponse>(`/api/pi/state${qs(projectId)}`),
-        request<PiResponse<{ messages?: unknown }>>(`/api/pi/thread${qs(projectId)}`),
-        request<PiResponse<{ models?: unknown }>>(`/api/pi/models${qs(projectId)}`),
-        request<PiStatus>('/api/pi/status'),
+      await promise;
+    } finally {
+      if (fullRefreshInFlight.current?.promise === promise) {
+        fullRefreshInFlight.current = null;
+      }
+    }
+  }, [projectId]);
+
+  const refreshCore = useCallback(async (): Promise<void> => {
+    const requestedProject = projectId;
+    if (!requestedProject) return;
+    try {
+      const [state, thread] = await Promise.all([
+        request<PiResponse>(`/api/pi/state${qs(requestedProject)}`),
+        request<PiResponse<{ messages?: unknown }>>(`/api/pi/thread${qs(requestedProject)}`),
       ]);
+      if (activeProject.current !== requestedProject) return;
       const stateData = (state.data || {}) as Record<string, unknown>;
       setSession(stateData);
       setMessages(normalizeMessages(thread.data?.messages));
-      setModels(normalizeModels(modelList.data?.models));
       setBusy(Boolean(stateData.isStreaming));
-      setStatus(runtime);
       setDisabled(false);
       setUnsupported(false);
       setError('');
     } catch (err) {
+      if (activeProject.current !== requestedProject) return;
       if (isUnsupported(err)) {
         setUnsupported(true);
       } else if (err instanceof ApiError && err.status === 409) {
@@ -114,8 +172,6 @@ export function usePiSession(projectId: string): PiSessionApi {
       } else {
         setError(err instanceof Error ? err.message : String(err));
       }
-    } finally {
-      setLoading(false);
     }
   }, [projectId]);
 
@@ -139,14 +195,22 @@ export function usePiSession(projectId: string): PiSessionApi {
     if (batch.some((event) => event.type === 'pi.settled')) {
       setBusy(false);
       setDraft(emptyDraft());
-      void refresh();
+      // A settled burst is one reconciliation opportunity, not N refreshes.
+      // The coordinator also makes overlapping runs single-flight.
+      coreRefresher.current?.schedule();
     }
-  }, [refresh]);
+  }, []);
 
   // Reset and load when the project changes.
   useEffect(() => {
-    seen.current = new Set();
+    activeProject.current = projectId;
+    fullRefreshInFlight.current = null;
+    eventCursor.current = createPiEventCursor();
     pending.current = [];
+    coreRefresher.current?.cancel();
+    coreRefresher.current = createCoalescedRefresh(refreshCore, {
+      delay: SETTLE_REFRESH_MS,
+    });
     if (flushTimer.current !== null) {
       window.clearTimeout(flushTimer.current);
       flushTimer.current = null;
@@ -160,7 +224,15 @@ export function usePiSession(projectId: string): PiSessionApi {
     setUnsupported(false);
     setLoading(true);
     void refresh();
-  }, [projectId, refresh]);
+    return () => {
+      coreRefresher.current?.cancel();
+      coreRefresher.current = null;
+      if (flushTimer.current !== null) {
+        window.clearTimeout(flushTimer.current);
+        flushTimer.current = null;
+      }
+    };
+  }, [projectId, refresh, refreshCore]);
 
   // Fold live events.  `pi.settled` reconciles and closes the draft turn.
   //
@@ -172,15 +244,10 @@ export function usePiSession(projectId: string): PiSessionApi {
   // never late.
   useEffect(() => {
     if (!projectId) return;
-    const fresh = events.filter((event) => (
-      typeof event.type === 'string'
-      && event.type.startsWith('pi.')
-      && String(event.data?.project_id || '') === projectId
-      && !seen.current.has(event.id)
-    ));
+    const fresh = consumePiEvents(
+      events, projectId, eventCursor.current,
+    ) as SfoEvent[];
     if (!fresh.length) return;
-    for (const event of fresh) seen.current.add(event.id);
-    if (seen.current.size > 5000) seen.current = new Set();
 
     pending.current.push(...fresh);
     const settled = fresh.some((event) => event.type === 'pi.settled');
@@ -199,14 +266,6 @@ export function usePiSession(projectId: string): PiSessionApi {
       }, DELTA_FLUSH_MS);
     }
   }, [events, projectId, flush]);
-
-  // Never leave a timer behind when the screen unmounts.
-  useEffect(() => () => {
-    if (flushTimer.current !== null) {
-      window.clearTimeout(flushTimer.current);
-      flushTimer.current = null;
-    }
-  }, []);
 
   const command = useCallback(async (payload: Record<string, unknown>): Promise<PiResponse> => {
     return request<PiResponse>('/api/pi/command', {

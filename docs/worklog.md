@@ -486,3 +486,17 @@
 - 保存走既有 `PATCH /api/config`，配置层继续校验范围并热加载；达到步数上限的回复会指出
   `operator.max_tool_steps` 及设置位置，不再只让操作员猜“继续”。
 - 测试：`tests/test_front_operator_settings.py` 6 例和现有 chat loop 配置热加载用例通过。
+
+### 18:25–18:45 P1 pi 页二次崩溃：事件游标 + settled 合并刷新
+- 复现路径（纯逻辑与原代码时序）：持续接收 pi 流式事件越过 5000 个 id 后，
+  旧逻辑执行 `seen.current = new Set()`；`events` 来自 store 的最新 300 条窗口，下一次
+  effect 会把其中全部旧事件再次当作 fresh。若尾部含 `pi.settled`，还会触发刷新；密集 settle
+  时每条都并发发出 state/thread/models/status 四个请求，并反复替换线程数组。
+- 根因：清空 Set 使“旧事件窗口”重新折叠，settled 侧又没有 debounce/single-flight；
+  delta 缓冲本身没有重复定时器，`refresh[projectId] → flush[refresh]` 的变化只发生在切项目，
+  会由同一个 project-refresh effect 的 cleanup 清理。
+- 修复：新增 `eventWindow.mjs` 的单调 seq 游标，cursor 一经推进不会因容量重置而回退；
+  `pi.settled` 改为 150ms trailing coalesce + in-flight 合并，只请求 state/thread 两项，
+  models/runtime 仅由初始/手动 refresh 拉取；切项目用 generation guard 丢弃旧请求回包。
+- 回归：`webui/tests/pi-event-window.test.mjs` 实际跑 6000 事件（store 只保留 300），断言不再
+  重放；另覆盖 dense settle 单飞、项目过滤。Python 前端护栏同步禁止恢复整 Set reset。
