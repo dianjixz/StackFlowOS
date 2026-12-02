@@ -20,10 +20,11 @@ import type { ScreenProps } from '../types';
 import { AiPane } from './AiPane';
 import { CapabilitiesPane } from './CapabilitiesPane';
 import { GeneralPane } from './GeneralPane';
+import { OperatorPane } from './OperatorPane';
 import { SecurityPane } from './SecurityPane';
 import { LoadingLine, selConfig } from './common';
 
-const TABS = ['general', 'security', 'ai', 'capabilities'] as const;
+const TABS = ['general', 'security', 'ai', 'operator', 'capabilities'] as const;
 type TabKey = (typeof TABS)[number];
 
 function parseTab(query: URLSearchParams): TabKey {
@@ -76,6 +77,7 @@ export default function SettingsScreen({ query }: ScreenProps): ReactNode {
   let pane: ReactNode;
   if (tab === 'security') pane = <SecurityPane />;
   else if (tab === 'ai') pane = <AiPane />;
+  else if (tab === 'operator') pane = <OperatorPane />;
   else if (tab === 'capabilities') pane = <CapabilitiesPane />;
   else pane = <GeneralPane />;
 
@@ -98,6 +100,7 @@ export default function SettingsScreen({ query }: ScreenProps): ReactNode {
           <Tab value="general" label={tr('settings.tab.general')} />
           <Tab value="security" label={tr('settings.tab.security')} />
           <Tab value="ai" label={tr('settings.tab.ai')} />
+          <Tab value="operator" label={tr('settings.tab.operator')} />
           <Tab value="capabilities" label={tr('settings.tab.capabilities')} />
         </TabList>
 

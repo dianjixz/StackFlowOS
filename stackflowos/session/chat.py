@@ -1194,7 +1194,9 @@ class ChatService:
             "每一步都写进了事件流（operator.action）。\n"
             f"剩余待办：\n```json\n"
             f"{json.dumps(notice, ensure_ascii=False, indent=2)}\n```\n"
-            "直接说「继续」即可从这份剩余待办接着做。")
+            "直接说「继续」即可从这份剩余待办接着做。\n"
+            f"（上限由 operator.max_tool_steps 控制，当前 {limit}；"
+            "在「设置 → 助手」里可调，热加载。）")
 
     @staticmethod
     def _pending_after_step_limit(

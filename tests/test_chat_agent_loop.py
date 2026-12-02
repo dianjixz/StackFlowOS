@@ -175,6 +175,32 @@ class ChatAgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('"remaining"', answer)
         self.assertEqual(len(provider.calls), 2)
         self.assertEqual(len(self.events("chat.step")), 2)
+        # The operator must learn where the knob lives, not just that it bit.
+        self.assertIn("operator.max_tool_steps", answer)
+
+    async def test_the_step_budget_is_a_live_config_value(self):
+        # The console writes ``operator.max_tool_steps`` via PATCH /api/config;
+        # the loop must pick it up without a restart.
+        self.assertEqual(self.app.chat._loop_max_steps(), 12)
+        await self.app.update_config({"operator": {"max_tool_steps": 9}})
+        self.assertEqual(self.app.chat._loop_max_steps(), 9)
+
+        # Distinct args: the repeat guard must not be what stops this loop.
+        provider = NativeProvider([call(f"c{i}", "unit_list", kind=f"k{i}")
+                                   for i in range(12)])
+        self.app.chat.provider = provider
+        await self.app.chat._llm_reply("一直查下去")
+        self.assertEqual(len(provider.calls), 9)
+        self.assertEqual(len(self.events("chat.step")), 9)
+
+    async def test_an_invalid_step_budget_is_refused(self):
+        from stackflowos.errors import SfoError
+        for bad in (0, 65, -3):
+            with self.subTest(value=bad):
+                with self.assertRaises(SfoError):
+                    await self.app.update_config(
+                        {"operator": {"max_tool_steps": bad}})
+        self.assertEqual(self.app.chat._loop_max_steps(), 12)
 
     async def test_a_failing_tool_is_observed_not_fatal(self):
         provider = NativeProvider([

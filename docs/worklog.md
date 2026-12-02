@@ -479,3 +479,10 @@
   `used / limit (%)`，否则显示“上下文：未提供”，避免把估算当真实数。
 - 测试：`tests/test_state_context.py` 3 例覆盖 provider 实测、仅供预算的估算、provider 字段识别；
   `npm run typecheck` 通过。
+
+### 18:15–18:25 助手运行参数进入 Web 设置页
+- “设置 → 助手”新增可编辑项：`operator.max_tool_steps`、`operator.shell_timeout_s`、
+  `operator.shell_commands`；同时只读展示作用其上的 `security.allow_shell` 与 `security.sandbox`。
+- 保存走既有 `PATCH /api/config`，配置层继续校验范围并热加载；达到步数上限的回复会指出
+  `operator.max_tool_steps` 及设置位置，不再只让操作员猜“继续”。
+- 测试：`tests/test_front_operator_settings.py` 6 例和现有 chat loop 配置热加载用例通过。
