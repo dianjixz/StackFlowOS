@@ -411,3 +411,17 @@
   - 产物已重建到 `stackflowos/webassets`（`index-BkJMEXhG.js`，hub 每次请求现读，**不用重启**）。
 - 测试：`tests/test_front_pi_stream.py` 4 例（合并窗口存在、`setDraft` 只在 flush 里、
   历史列表 memo、草稿截断）。
+
+### 17:10–17:35 助手补上 shell（操作员权限，但带护栏）
+- 诉求（operator）："助手竟然没有 shell 权限，它应该是 stackflowos 中权限最大的"。
+- 事实核查：`OPERATOR_TOOLS` 里确实没有 `shell.exec`，而 §6.4 又写着"助手是操作员的代理"，
+  两处自相矛盾；worker 侧有 `shell.exec`（`agents/tools.py:1529`，带 landlock/timeout/裁剪）。
+- 实现：新增 `stackflowos/session/shell.py::run_shell()`（不复用 worker 的 executor，避免把
+  审批/租约语义带进 operator 路径）：超时钳制 + 进程组 SIGKILL、stdout/stderr 各 200KB 上限
+  并统计丢弃字节、子进程环境剔除密钥类变量、`security.sandbox` 非 off 时走同一套
+  `wrap_shell_command`。`operator.py` 增 `shell.exec(command, cwd?, timeout_s?)`，
+  `security.allow_shell=false` 时整体关闭，每次调用照旧写 `operator.action`；
+  `chat.py` 增加渲染（退出码/超时/输出/stderr/截断）。架构文档 §6.4 的边界描述同步改掉。
+- 测试：`tests/test_operator_shell.py` 12 例（正常退出、非零退出、超时杀组、cwd 校验、
+  密钥环境不继承、输出封顶、allow_shell 关闭、非法 timeout、env 过滤、clamp、
+  端到端 prompt→tool→answer、目录里有 shell.exec）。
