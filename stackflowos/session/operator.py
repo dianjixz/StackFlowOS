@@ -757,6 +757,7 @@ class OperatorTools:
         return False
 
     async def _project_read(self, args: dict) -> dict:
+        import os
         from pathlib import Path
 
         project = self.app.projects.get(str(args.get("project_id") or ""))
@@ -778,9 +779,7 @@ class OperatorTools:
             requested_limit = args.get("max_bytes")
         limit = self._byte_arg(requested_limit, "limit", 16_384, 1, 65_536)
         with target.open("rb") as handle:
-            info = handle.seek(0, 2)
-            handle.seek(0)
-            total_bytes = int(info)
+            total_bytes = int(os.fstat(handle.fileno()).st_size)
             if offset >= total_bytes:
                 return {
                     "path": relative,
