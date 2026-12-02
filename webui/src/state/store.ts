@@ -199,6 +199,17 @@ export interface StreamState {
   messageId: string | null;
 }
 
+export interface ContextState {
+  context_used: number | null;
+  context_limit: number | null;
+  turn: number;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  total_tokens: number | null;
+  budget_tokens: number | null;
+  source: 'provider' | 'unavailable';
+}
+
 export interface SfoState {
   loaded: boolean;
   loading: boolean;
@@ -214,6 +225,7 @@ export interface SfoState {
   rules: Rule[];
   events: SfoEvent[];
   chat: ChatMessage[];
+  context: ContextState | null;
   config: SfoConfig | null;
   stats: Record<string, any>;
   stream: StreamState;
@@ -235,6 +247,7 @@ const initialState: SfoState = {
   rules: [],
   events: [],
   chat: [],
+  context: null,
   config: null,
   stats: {},
   stream: { active: false, text: '', startedAt: 0, messageId: null },
@@ -351,6 +364,9 @@ export function applySnapshot(data: Record<string, any>): void {
     config: data.config || state.config,
     stats: data.stats || {},
     chat: mergeChat(Array.isArray(data.chat) ? data.chat : [], state.chat),
+    context: data.context && typeof data.context === 'object'
+      ? data.context as ContextState
+      : state.context,
     events,
     lastSeq,
     loaded: true,

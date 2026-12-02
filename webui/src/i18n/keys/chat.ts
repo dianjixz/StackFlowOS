@@ -23,6 +23,12 @@ export const zh = {
   'chat.panel.no_projects_hint': '在对话里说一句要做什么。',
   'chat.panel.pending': '{n} 待审批',
   'chat.panel.open_project': '打开项目 {name}',
+  'chat.context.title': '对话上下文',
+  'chat.context.provider': 'provider 实测',
+  'chat.context.unavailable': '未提供',
+  'chat.context.used': '用量',
+  'chat.context.turns': '轮数',
+  'chat.context.not_provided': '上下文：未提供',
 };
 
 export const en = {
@@ -46,4 +52,10 @@ export const en = {
   'chat.panel.no_projects_hint': 'Say what you want built in the conversation.',
   'chat.panel.pending': '{n} pending',
   'chat.panel.open_project': 'Open project {name}',
+  'chat.context.title': 'Conversation context',
+  'chat.context.provider': 'provider reported',
+  'chat.context.unavailable': 'Unavailable',
+  'chat.context.used': 'Usage',
+  'chat.context.turns': 'Turns',
+  'chat.context.not_provided': 'Context: unavailable',
 };

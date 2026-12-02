@@ -30,6 +30,10 @@ class Usage:
     prompt: int = 0
     completion: int = 0
     total: int = 0
+    #: True only when at least one token count came from the provider payload.
+    #: Callers may still fill the numeric fields for budgeting, but product UI
+    #: must not present those estimates as measured context usage.
+    reported: bool = False
 
     def __post_init__(self) -> None:
         self.prompt = max(0, int(self.prompt or 0))
@@ -42,6 +46,12 @@ class Usage:
     def from_dict(cls, data: Any) -> "Usage":
         if not isinstance(data, dict):
             return cls()
+        reported = any(key in data for key in (
+            "prompt", "prompt_tokens", "input_tokens", "promptTokenCount",
+            "completion", "completion_tokens", "output_tokens",
+            "candidatesTokenCount", "total", "total_tokens",
+            "totalTokenCount",
+        ))
         prompt = data.get("prompt", data.get("prompt_tokens",
                                              data.get("input_tokens",
                                                       data.get(
@@ -53,7 +63,8 @@ class Usage:
                                                     "candidatesTokenCount", 0))))
         total = data.get("total", data.get("total_tokens",
                                            data.get("totalTokenCount", 0)))
-        return cls(prompt=prompt, completion=completion, total=total)
+        return cls(prompt=prompt, completion=completion, total=total,
+                   reported=reported)
 
     def merged(self, other: "Usage") -> "Usage":
         """Merge incremental usage chunks (streaming providers split them)."""
@@ -61,13 +72,16 @@ class Usage:
             prompt=max(self.prompt, other.prompt),
             completion=max(self.completion, other.completion),
             total=max(self.total, other.total)
-            or max(self.prompt, other.prompt) + max(self.completion, other.completion),
+            or max(self.prompt, other.prompt)
+            + max(self.completion, other.completion),
+            reported=self.reported or other.reported,
         )
 
     def add(self, other: "Usage") -> "Usage":
         return Usage(prompt=self.prompt + other.prompt,
                      completion=self.completion + other.completion,
-                     total=self.total + other.total)
+                     total=self.total + other.total,
+                     reported=self.reported or other.reported)
 
     def to_dict(self) -> dict:
         return {"prompt": self.prompt, "completion": self.completion,

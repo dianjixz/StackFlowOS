@@ -32,7 +32,7 @@ from ..util.jsonio import read_json, write_json
 from ..util.logging import get_logger
 from ..ai.llm import attach_runtime, complete, supports_native_tools
 from ..ai.providers import internal_tool_name, provider_tool_name
-from ..ai.types import ToolCall, coerce_tool_calls
+from ..ai.types import ToolCall, Usage, coerce_tool_calls
 from .operator import catalog_text, native_tool_schemas, tool_names
 
 MAX_HISTORY = 200
@@ -185,6 +185,10 @@ class ChatService:
         self._messages: list[ChatMessage] = []
         self._tasks: set[asyncio.Task] = set()
         self._closed = False
+        #: Usage from the most recent provider response in this assistant.
+        #: Provider-reported counts are exposed; estimator-filled values remain
+        #: available to budgets but are reported as unavailable in the UI.
+        self._last_usage = Usage()
         # Share usage/cost/context accounting with every provider instance;
         # app.update_config swaps providers but keeps the same runtime.
         try:
@@ -234,6 +238,32 @@ class ChatService:
     # -- public API -------------------------------------------------------
     def history(self, limit: int = 100) -> list[dict]:
         return [m.to_dict() for m in self._messages[-limit:]]
+
+    def context_usage(self) -> dict:
+        """Provider-measured context state for ``/api/state`` and the UI."""
+        llm_cfg = getattr(getattr(self.app, "config", None), "llm", None)
+        try:
+            limit = int(getattr(llm_cfg, "max_context_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            limit = 0
+        usage = self._last_usage
+        measured = bool(usage.reported and usage.total > 0)
+        return {
+            "context_used": usage.total if measured else None,
+            "context_limit": limit or None,
+            "turn": sum(1 for message in self._messages
+                        if message.role == "user"),
+            "prompt_tokens": usage.prompt if measured else None,
+            "completion_tokens": usage.completion if measured else None,
+            "total_tokens": usage.total if measured else None,
+            "budget_tokens": limit or None,
+            "source": "provider" if measured else "unavailable",
+        }
+
+    def _observe_usage(self, result: Any) -> None:
+        usage = getattr(result, "usage", None)
+        if isinstance(usage, Usage):
+            self._last_usage = usage
 
     async def send_user(self, text: str, *, from_: str = "human:operator") -> dict:
         text = (text or "").strip()
@@ -1091,6 +1121,7 @@ class ChatService:
             result = await complete(self.provider, messages, tools=tools,
                                     role="assistant",
                                     on_delta=self._step_stream(on_delta))
+            self._observe_usage(result)
             raw = (result.text or "").strip()
             calls = coerce_tool_calls(result.tool_calls)
             if calls:

@@ -2766,6 +2766,7 @@ class App:
                  if r.source == "rule"]
         events = [r.to_dict() for r in self.eventlog.tail(80)]
         chat = self.chat.history(80) if hasattr(self, "chat") else []
+        context = self.chat.context_usage() if hasattr(self, "chat") else None
         leases = [l.to_dict() for l in self.leases.list(active_only=True)]
         info = {
             "name": self.config.system.name,
@@ -2794,6 +2795,7 @@ class App:
             "rules": rules,
             "events": events,
             "chat": chat,
+            "context": context,
             "config": self.config.public_dict(),
             "stats": self.stats(),
         }

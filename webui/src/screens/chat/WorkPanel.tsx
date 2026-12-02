@@ -10,14 +10,23 @@ import { HStack, VStack } from '@astryxdesign/core/Layout';
 import { Heading, Text } from '@astryxdesign/core/Text';
 import { Button } from '@astryxdesign/core/Button';
 import { Badge } from '@astryxdesign/core/Badge';
+import { Card } from '@astryxdesign/core/Card';
 import { ProgressBar } from '@astryxdesign/core/ProgressBar';
 import { ClickableCard } from '@astryxdesign/core/ClickableCard';
 import { List, ListItem } from '@astryxdesign/core/List';
 import { Avatar } from '@astryxdesign/core/Avatar';
 import { Divider } from '@astryxdesign/core/Divider';
 import { EmptyState } from '@astryxdesign/core/EmptyState';
+import { MetadataList, MetadataListItem } from '@astryxdesign/core/MetadataList';
 import { t } from '../../i18n';
-import { useStore, type Agent, type Project, type SfoEvent, type SfoState } from '../../state/store';
+import {
+  useStore,
+  type Agent,
+  type ContextState,
+  type Project,
+  type SfoEvent,
+  type SfoState,
+} from '../../state/store';
 import { navigate } from '../../shell/router';
 import {
   agoShort,
@@ -35,6 +44,7 @@ const STATUS_RANK: Record<string, number> = { active: 0, review: 1, degraded: 2,
 const selProjects = (s: SfoState): Project[] => s.projects;
 const selAgents = (s: SfoState): Agent[] => s.agents;
 const selEvents = (s: SfoState): SfoEvent[] => s.events;
+const selContext = (s: SfoState): ContextState | null => s.context;
 
 function badgeVariant(tone: ReturnType<typeof statusTone>): 'neutral' | 'info' | 'success' | 'warning' | 'error' {
   switch (tone) {
@@ -55,6 +65,42 @@ function SectionHeader({ title, hint, action }: { title: string; hint?: string; 
       </HStack>
       {action}
     </HStack>
+  );
+}
+
+function ContextCard({ context }: { context: ContextState | null }): ReactNode {
+  const measured = context?.source === 'provider'
+    && typeof context.context_used === 'number'
+    && typeof context.context_limit === 'number'
+    && context.context_limit > 0;
+  const used = measured ? Number(context.context_used) : null;
+  const limit = measured ? Number(context.context_limit) : null;
+  const percent = used !== null && limit
+    ? Math.min(100, (used / limit) * 100)
+    : null;
+  const usageLabel = measured && used !== null && limit !== null
+    ? `${used.toLocaleString()} / ${limit.toLocaleString()} (${percent?.toFixed(1)}%)`
+    : t('chat.context.not_provided');
+  return (
+    <Card padding={3}>
+      <VStack gap={2}>
+        <HStack justify="between" align="center" gap={2}>
+          <Text type="label" weight="semibold">{t('chat.context.title')}</Text>
+          <Badge
+            label={measured ? t('chat.context.provider') : t('chat.context.unavailable')}
+            variant={measured ? 'success' : 'neutral'}
+          />
+        </HStack>
+        <MetadataList label={{ position: 'start', width: 74 }}>
+          <MetadataListItem label={t('chat.context.used')}>
+            {usageLabel}
+          </MetadataListItem>
+          <MetadataListItem label={t('chat.context.turns')}>
+            {String(context?.turn ?? 0)}
+          </MetadataListItem>
+        </MetadataList>
+      </VStack>
+    </Card>
   );
 }
 
@@ -130,6 +176,7 @@ export function WorkPanel(): ReactNode {
   const projects = useStore(selProjects);
   const agents = useStore(selAgents);
   const events = useStore(selEvents);
+  const context = useStore(selContext);
 
   const sortedProjects = [...projects].sort((a, b) => {
     const rankA = STATUS_RANK[a.degraded ? 'degraded' : a.status] ?? 9;
@@ -161,6 +208,8 @@ export function WorkPanel(): ReactNode {
           onClick={() => navigate('projects')}
         />
       </HStack>
+
+      <ContextCard context={context} />
 
       <VStack gap={2}>
         <SectionHeader

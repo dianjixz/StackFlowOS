@@ -469,3 +469,13 @@
   跨项目 task/agent 检查保持不变，陈旧 token 不会变成第二个项目授权。
 - 测试：`tests/test_rpc_scope.py::test_task_project_wins_over_a_stale_credential_project`
   覆盖错误 token project + 正确 task project 的 `task.list`/`task.update`，并确认仍不能访问其他项目。
+
+### 18:00–18:15 对话上下文用量 E4：只显示 provider 实测值
+- `Usage` 增加 `reported` 来源位：provider payload 带 token 字段时置真；仅为预算补上的
+  `estimate_messages_tokens` 仍可参与限额，但 UI 标记为 `unavailable`。
+- `ChatService.context_usage()` 暴露 `context_used/context_limit/turn` 及 prompt/completion/total；
+  `/api/state` 新增顶层 `context`，轮数取已落库 user message 数。
+- 前端 store 保存 `context`，现场栏新增“对话上下文”状态卡：有实测值显示
+  `used / limit (%)`，否则显示“上下文：未提供”，避免把估算当真实数。
+- 测试：`tests/test_state_context.py` 3 例覆盖 provider 实测、仅供预算的估算、provider 字段识别；
+  `npm run typecheck` 通过。
