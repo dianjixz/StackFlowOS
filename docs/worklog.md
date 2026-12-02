@@ -500,3 +500,24 @@
   models/runtime 仅由初始/手动 refresh 拉取；切项目用 generation guard 丢弃旧请求回包。
 - 回归：`webui/tests/pi-event-window.test.mjs` 实际跑 6000 事件（store 只保留 300），断言不再
   重放；另覆盖 dense settle 单飞、项目过滤。Python 前端护栏同步禁止恢复整 Set reset。
+
+### 17:26–17:40 助手步数上限：默认提到 12，并在「设置 → 助手」里可改
+- 现象（operator）：助手总说"用满了 6 步"，而 web 上找不到这个设置。
+- 核查：`MAX_CHAT_STEPS` 当初是模块常量 6，只在 `app.chat.max_steps` 上留了测试用覆盖；
+  `operator.max_tool_steps` 这段配置由并行的 `c351614` 补上（默认 12，1..64 校验），
+  `chat._loop_max_steps()` 也已经优先读它——**缺的只是 UI**。另外 operator 正在跑的 hub
+  是 17:18 启动的，配置里连 `operator` 段都没有，所以仍然按 6 步跑。
+- 补上的东西（`5539735`，与并行 agent 的 settings 提交合并）：
+  - 新增设置页第 5 个 tab「助手」（`#/settings?tab=operator`，`OperatorPane.tsx`）：
+    单轮最大工具步数（1..64）、默认命令超时、shell 允许命令（逗号分隔），
+    只提交改动字段；只读显示 `security.allow_shell` / `security.sandbox`。
+  - i18n 中英各 18 个键；`PATCH /api/config` 热加载，不需要重启。
+  - 步数耗尽时的回复现在会点名 `operator.max_tool_steps` 与设置页位置。
+  - 测试：`tests/test_front_operator_settings.py`（6 例，含"每个键中英都在"）、
+    `tests/test_chat_agent_loop.py` +2 例（配置热加载立即生效、非法值被拒）。
+- 顺手修：`_explain_tool_result("project.read")` 在调用方没给 `offset` 时
+  `offset + len(...)` 抛 `TypeError`（`test_attach_project` 因此红），改为有 offset 才拼 true stat。
+- 验证：headless Chrome 打开 `#/settings?tab=operator` 实测渲染出"单轮最大工具步数 / 允许的命令"，
+  无页面错误；全量 **1496 passed / 1 failed / 3 skipped**（红仍是 HEAD 就红的 `test_front_i18n`）。
+- 待 operator：`systemctl --user restart stackflowos-hub.service`（当前 hub 启动于 17:18，
+  代码与配置段都早于本次改动），重启后默认 12 步，可在设置页改。

@@ -1447,8 +1447,13 @@ class ChatService:
             total = data.get("total_bytes")
             offset = data.get("offset")
             next_offset = data.get("next_offset")
-            suffix = (f"；已读 {offset}..{offset + len(content.encode('utf-8'))}"
-                      f" / {total} 字节；next_offset={next_offset}")
+            # ``offset`` is optional: a plain read (or an older caller) sends
+            # only content/total_bytes, and a paginated one adds both.
+            if isinstance(offset, int):
+                suffix = (f"；已读 {offset}..{offset + len(content.encode('utf-8'))}"
+                          f" / {total} 字节；next_offset={next_offset}")
+            else:
+                suffix = ""
             return (f"`{data.get('path')}` 的内容（true stat{suffix}）：\n```\n"
                     + content[:1200] + "\n```")
         if tool == "project.list":
