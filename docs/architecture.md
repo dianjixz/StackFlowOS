@@ -511,7 +511,12 @@ class ApprovalRequest:
 
 边界：
 * 工人 Agent 仍然走 `approval.request`，助手身份不能替它们自动放行工作动作；
-* 助手没有 `shell.exec`，文件读取被限制在项目 workspace 内，不能碰宿主任意路径；
+* 助手**有** `shell.exec`（`session/shell.py`）：操作员本人的权限，但不进审批队列、
+  也不是无护栏的管道——默认 60s/最长 600s 超时并杀整个进程组、stdout/stderr 各
+  200KB 封顶（超出计数后丢弃）、子进程环境剔除密钥类变量（`*_TOKEN`/`*_KEY`/
+  `PASSWORD`…）、`security.allow_shell=false` 时整体关闭、`security.sandbox` 非 off 时
+  走 worker 同一套 landlock/bwrap 包装；每次调用写 `operator.action`；
+* 文件读取（`project.read`/`project.files`）仍限制在项目 workspace 内；
 * 删除项目在人工 UI 仍要求输入项目名；助手路径由对话指令触发，但保留完整审计；
 * 这是有意的信任选择：把"人机交互入口"等同于"操作员"。若未来接不可信输入，
   应把 operator 工具降级为 approval-gated，或在会话上加签名确认。

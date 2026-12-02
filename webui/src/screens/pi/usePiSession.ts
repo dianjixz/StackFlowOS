@@ -32,6 +32,11 @@ const selSse = (s: SfoState): SfoState['sse'] => s.sse;
 
 const qs = (projectId: string): string => `?project_id=${encodeURIComponent(projectId)}`;
 
+/** Coalescing window for live `pi.*` deltas (see the fold effect). */
+const DELTA_FLUSH_MS = 90;
+/** Flush early when this many deltas pile up (a burst must not be delayed). */
+const MAX_PENDING_EVENTS = 400;
+
 interface PiResponse<T = Record<string, unknown>> {
   project_id: string;
   command?: string;
@@ -79,6 +84,9 @@ export function usePiSession(projectId: string): PiSessionApi {
   const [uiRequests, setUiRequests] = useState<PiUiRequest[]>([]);
   const [status, setStatus] = useState<PiStatus | null>(null);
   const seen = useRef<Set<string>>(new Set());
+  // Buffered pi.* events, flushed on a timer instead of one render per delta.
+  const pending = useRef<SfoEvent[]>([]);
+  const flushTimer = useRef<number | null>(null);
 
   const refresh = useCallback(async (): Promise<void> => {
     if (!projectId) return;
@@ -111,9 +119,38 @@ export function usePiSession(projectId: string): PiSessionApi {
     }
   }, [projectId]);
 
+  const flush = useCallback((): void => {
+    const batch = pending.current;
+    pending.current = [];
+    if (!batch.length) return;
+    setDraft((prev) => batch.reduce((acc, event) => foldEvent(acc, event), prev));
+
+    const incoming = batch
+      .map((event) => uiRequestOf(event))
+      .filter((item): item is PiUiRequest => item !== null);
+    if (incoming.length) {
+      setUiRequests((prev) => {
+        const ids = new Set(incoming.map((item) => item.requestId));
+        return [...prev.filter((item) => !ids.has(item.requestId)), ...incoming];
+      });
+    }
+
+    if (batch.some((event) => event.type === 'pi.run.start')) setBusy(true);
+    if (batch.some((event) => event.type === 'pi.settled')) {
+      setBusy(false);
+      setDraft(emptyDraft());
+      void refresh();
+    }
+  }, [refresh]);
+
   // Reset and load when the project changes.
   useEffect(() => {
     seen.current = new Set();
+    pending.current = [];
+    if (flushTimer.current !== null) {
+      window.clearTimeout(flushTimer.current);
+      flushTimer.current = null;
+    }
     setMessages([]);
     setDraft(emptyDraft());
     setSession({});
@@ -126,6 +163,13 @@ export function usePiSession(projectId: string): PiSessionApi {
   }, [projectId, refresh]);
 
   // Fold live events.  `pi.settled` reconciles and closes the draft turn.
+  //
+  // pi streams thinking/text/tool deltas at tens of events per second.  Folding
+  // every one straight into state re-rendered the whole screen (a long thread is
+  // thousands of nodes) per delta, which drove React into "Maximum update depth
+  // exceeded" and wedged the tab.  Deltas are buffered here and flushed at most
+  // every `DELTA_FLUSH_MS`; a settle flushes immediately so the final message is
+  // never late.
   useEffect(() => {
     if (!projectId) return;
     const fresh = events.filter((event) => (
@@ -138,25 +182,31 @@ export function usePiSession(projectId: string): PiSessionApi {
     for (const event of fresh) seen.current.add(event.id);
     if (seen.current.size > 5000) seen.current = new Set();
 
-    setDraft((prev) => fresh.reduce((acc, event) => foldEvent(acc, event), prev));
-
-    const incoming = fresh
-      .map((event) => uiRequestOf(event))
-      .filter((item): item is PiUiRequest => item !== null);
-    if (incoming.length) {
-      setUiRequests((prev) => {
-        const ids = new Set(incoming.map((item) => item.requestId));
-        return [...prev.filter((item) => !ids.has(item.requestId)), ...incoming];
-      });
+    pending.current.push(...fresh);
+    const settled = fresh.some((event) => event.type === 'pi.settled');
+    if (settled || pending.current.length >= MAX_PENDING_EVENTS) {
+      if (flushTimer.current !== null) {
+        window.clearTimeout(flushTimer.current);
+        flushTimer.current = null;
+      }
+      flush();
+      return;
     }
-
-    if (fresh.some((event) => event.type === 'pi.run.start')) setBusy(true);
-    if (fresh.some((event) => event.type === 'pi.settled')) {
-      setBusy(false);
-      setDraft(emptyDraft());
-      void refresh();
+    if (flushTimer.current === null) {
+      flushTimer.current = window.setTimeout(() => {
+        flushTimer.current = null;
+        flush();
+      }, DELTA_FLUSH_MS);
     }
-  }, [events, projectId, refresh]);
+  }, [events, projectId, flush]);
+
+  // Never leave a timer behind when the screen unmounts.
+  useEffect(() => () => {
+    if (flushTimer.current !== null) {
+      window.clearTimeout(flushTimer.current);
+      flushTimer.current = null;
+    }
+  }, []);
 
   const command = useCallback(async (payload: Record<string, unknown>): Promise<PiResponse> => {
     return request<PiResponse>('/api/pi/command', {

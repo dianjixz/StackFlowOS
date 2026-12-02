@@ -389,3 +389,25 @@
   真模型（deepseek-flash，原生 tools）实测：一轮 2–3 步、4 次工具调用，
   且模型自己发现了 `kind=service` 返回 0 的 bug（已修）。
 - 待 operator 执行：`systemctl --user restart stackflowos-hub.service`。
+
+### 16:30–17:10 pi 屏流式更新把网页打崩（前端）
+- 现象（operator）：pi agent 跑对话时 StackFlowOS 网页崩溃。
+- 复现（headless Chrome + 本地临时 hub + 真实 1.2MB 会话 + 合成 `pi.delta` 洪水，A/B 同一套脚本）：
+  | bundle | 2 delta/s | 60 delta/s |
+  |---|---|---|
+  | 旧产物 | 77 帧/2s（约 40fps），0 错 | **150s 超时无返回 = 标签页卡死** |
+  | 修复后 | 121 帧/2s（60fps），0 错 | 121 帧/2s，0 错 |
+  旧产物在 60/s 下报 `Minified React error #185`（Maximum update depth exceeded），
+  dev 产物给出完整信息：`[store] listener failed` ← `applyEvent` → `setState` → `forceStoreRerender`，
+  随后主线程不再响应 `requestAnimationFrame`。
+- 根因：`usePiSession` 把每个 `pi.*` 事件直接 `setDraft`，于是**每个 delta 都整屏重渲染**；
+  一个长会话已是 8000+ DOM 节点，60 次/秒的渲染把 React 逼进嵌套更新上限，标签页被卡死。
+- 修复（`webui/src/screens/pi/`）：
+  - `usePiSession.ts`：pi 事件先进 `pending` 缓冲，`DELTA_FLUSH_MS=90ms` 合并 flush
+    （`MAX_PENDING_EVENTS=400` 突发提前 flush）；`pi.settled` 立即 flush，最终消息不会延迟；
+    切项目/卸载时清定时器。
+  - `index.tsx`：`MessageRow` 改 `memo`，已完成的对话元素用 `useMemo` 固化身份——
+    delta 只重渲染草稿子树，8000 个历史节点不再参与 diff；草稿文本 `clip(…, 24000)` 封顶。
+  - 产物已重建到 `stackflowos/webassets`（`index-BkJMEXhG.js`，hub 每次请求现读，**不用重启**）。
+- 测试：`tests/test_front_pi_stream.py` 4 例（合并窗口存在、`setDraft` 只在 flush 里、
+  历史列表 memo、草稿截断）。

@@ -1295,6 +1295,24 @@ class ChatService:
                     f"/{llm.get('model') or '-'}。")
         if tool == "lease.list":
             return f"活跃租约 {len(data.get('leases') or [])} 个。"
+        if tool == "shell.exec":
+            command = _clip(str(data.get("command") or ""), 160)
+            if data.get("timed_out"):
+                status = (f"超时（{data.get('timeout_s')}s），已杀进程组")
+            else:
+                status = f"退出码 {data.get('exit_code')}"
+            lines = [f"`{command}` → {status}"]
+            out = _clip(str(data.get("stdout") or "").strip(), 800)
+            err = _clip(str(data.get("stderr") or "").strip(), 400)
+            if out:
+                lines.append("```\n" + out + "\n```")
+            if err:
+                lines.append(f"stderr：{err}")
+            if data.get("truncated"):
+                lines.append(f"（输出已截断，丢弃 {data.get('dropped_bytes') or 0} 字节）")
+            if data.get("sandbox") not in (None, "off"):
+                lines.append(f"（sandbox={data.get('sandbox')}）")
+            return "\n".join(lines)
         if tool == "agent.list":
             agents = data.get("agents") or []
             return f"Agent {len(agents)} 个：" + "、".join(

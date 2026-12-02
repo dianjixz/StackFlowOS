@@ -75,6 +75,11 @@ OPERATOR_TOOLS: dict[str, OperatorTool] = {
         "project.read", "data.read", "读取项目工作区文本文件",
         {"project_id": "string", "path": "string",
          "max_bytes": "integer?"}),
+    "shell.exec": OperatorTool(
+        "shell.exec", "shell.exec",
+        "在 hub 宿主机上跑一条 shell 命令（操作员本人权限；stdout/stderr 截断，"
+        "默认 60s、最长 600s，超时杀整个进程组；环境中的密钥类变量会被剔除）",
+        {"command": "string", "cwd": "string?", "timeout_s": "number?"}),
     "task.list": OperatorTool(
         "task.list", "data.read", "列出任务",
         {"project_id": "string?"}),
@@ -543,6 +548,45 @@ class OperatorTools:
 
     async def _project_complete(self, args: dict) -> dict:
         return await self.app.complete_project(str(args.get("project_id") or ""))
+
+    async def _shell_exec(self, args: dict) -> dict:
+        """The operator's own shell, bounded and audited.
+
+        Operator intent typed into the chat is the same authority as the
+        operator's terminal (§6.4), so this does not park in the approval queue
+        — but it is not an unguarded pipe either: timeout + process-group kill,
+        capped capture, secret-stripped environment, and the optional OS sandbox
+        (``security.sandbox``) when the operator enabled one.
+        """
+        from pathlib import Path
+
+        from ..agents.sandbox import wrap_shell_command
+        from .shell import MAX_TIMEOUT_S, clamp_timeout, run_shell
+
+        security = getattr(self.app.config, "security", None)
+        if security is not None and not bool(getattr(security, "allow_shell", True)):
+            raise BadRequest(
+                "shell execution is disabled (security.allow_shell=false)")
+        command = str(args.get("command") or "").strip()
+        if not command:
+            raise BadRequest("command is required")
+        configured_max = float(getattr(security, "shell_max_timeout_s", MAX_TIMEOUT_S)
+                              or MAX_TIMEOUT_S)
+        timeout_s = clamp_timeout(args.get("timeout_s"),
+                                  maximum=min(configured_max, MAX_TIMEOUT_S))
+        paths = getattr(self.app.config, "paths", None)
+        default_root = Path(getattr(paths, "root", Path.cwd()))
+        cwd = (Path(str(args.get("cwd") or default_root)).expanduser()).resolve()
+        if not cwd.is_dir():
+            raise BadRequest(f"cwd is not a directory: {cwd}")
+        writable = [default_root]
+        state_dir = getattr(paths, "state_dir", None)
+        if state_dir:
+            writable.append(Path(state_dir))
+        sandbox = wrap_shell_command(self.app.config, command, cwd=cwd,
+                                     writable_paths=writable, logger=self.log)
+        return await run_shell(command, cwd=cwd, timeout_s=timeout_s,
+                               sandbox=sandbox)
 
     async def _project_files(self, args: dict) -> dict:
         from pathlib import Path

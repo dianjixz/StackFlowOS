@@ -8,7 +8,7 @@
  * letting them hit 403s.
  */
 
-import { useMemo, useState, type ReactNode } from 'react';
+import { memo, useMemo, useState, type ReactNode } from 'react';
 import {
   HStack,
   Layout,
@@ -63,7 +63,7 @@ const selProjects = (s: SfoState): Project[] => s.projects;
 /* messages                                                            */
 /* ------------------------------------------------------------------ */
 
-function MessageRow({ message }: { message: PiMessage }): ReactNode {
+const MessageRow = memo(function MessageRow({ message }: { message: PiMessage }): ReactNode {
   if (message.role === 'system') {
     return <ChatSystemMessage key={message.id}>{clip(message.text, 400)}</ChatSystemMessage>;
   }
@@ -92,7 +92,7 @@ function MessageRow({ message }: { message: PiMessage }): ReactNode {
       </ChatMessageBubble>
     </ChatMessage>
   );
-}
+});
 
 /* ------------------------------------------------------------------ */
 /* project picker                                                      */
@@ -220,6 +220,14 @@ function PiSessionView({ projectId }: { projectId: string }): ReactNode {
     if (!model.id) return '';
     return `${String(model.provider || '')}/${String(model.id)}`;
   }, [pi.session]);
+
+  // The finished messages never change during a run.  Memoising the *elements*
+  // (not just the data) keeps their identity stable, so React bails out of
+  // reconciling thousands of chat nodes on every streamed delta.
+  const history = useMemo(
+    () => pi.messages.map((message) => <MessageRow key={message.id} message={message} />),
+    [pi.messages],
+  );
 
   const allTools = useMemo(() => [
     ...pi.messages.flatMap((message) => message.tools),
@@ -353,7 +361,7 @@ function PiSessionView({ projectId }: { projectId: string }): ReactNode {
   } else {
     log = (
       <ChatMessageList gap={3} isStreaming={pi.busy}>
-        {pi.messages.map((message) => <MessageRow key={message.id} message={message} />)}
+        {history}
         {pi.draft.text || pi.draft.thinking || pi.draft.tools.length ? (
           <ChatMessage
             sender="assistant"
@@ -368,7 +376,7 @@ function PiSessionView({ projectId }: { projectId: string }): ReactNode {
                 ? <Text size="sm" color="secondary" maxLines={6}>{pi.draft.thinking}</Text>
                 : null}
               {pi.draft.text
-                ? <Markdown density="compact">{pi.draft.text}</Markdown>
+                ? <Markdown density="compact">{clip(pi.draft.text, 24000)}</Markdown>
                 : <Text size="sm" color="secondary">{t('chat.typing')}…</Text>}
             </ChatMessageBubble>
           </ChatMessage>
