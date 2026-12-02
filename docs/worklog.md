@@ -460,3 +460,12 @@
 - 测试：`tests/test_operator_shell.py` 覆盖真实 UTF-8 字节分页、10 KiB 内容不被通用上限截断、
   白名单/cwd 逃逸/危险命令、日志、超时与进程组回收；`tests/test_chat_agent_loop.py` 覆盖
   truncated + remaining 结构。
+
+### 17:45–18:00 worker 项目归属 E5：task 是权威资源范围
+- 根因：`App._require_own_project()` 直接返回 RPC token 里的 `project_id`，没有先检查
+  `principal.task_id`。worker/reviewer 的 task 已在 StackFlowOS，但凭证项目提示为空或陈旧时，
+  scope 层在 capability 规则之前就拒绝，所以 `data.read principal="*"` 永远不会被求值。
+- 修复：有效项目改为“principal.task_id 所属项目优先，task 缺失时才回退 token project_id”；
+  跨项目 task/agent 检查保持不变，陈旧 token 不会变成第二个项目授权。
+- 测试：`tests/test_rpc_scope.py::test_task_project_wins_over_a_stale_credential_project`
+  覆盖错误 token project + 正确 task project 的 `task.list`/`task.update`，并确认仍不能访问其他项目。

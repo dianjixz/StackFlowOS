@@ -174,6 +174,31 @@ class RpcScopeTests(unittest.IsolatedAsyncioTestCase):
                          {self.pa.id})
         await self._assert_denied(worker, "task.list", {"project_id": self.pb.id})
 
+    async def test_task_project_wins_over_a_stale_credential_project(self):
+        """A worker belongs to its task's project above the token hint.
+
+        coder.2/reviewer.3 were denied ``project 'StackFlowOS'`` even though
+        their task lived there: scope used ``principal.project_id`` before
+        checking ``principal.task_id``.  The task binding is the resource the
+        supervisor actually issued, so it must resolve the project.
+        """
+        stale = self._unit_auth(
+            "unit-stale", self.pb.id, "coder", self.agent_a1.id, self.ta.id)
+        listed = await self._call(
+            stale, "task.list", {"project_id": self.pa.name})
+        self.assertEqual({task["project_id"] for task in listed["tasks"]},
+                         {self.pa.id})
+
+        updated = await self._call(
+            stale, "task.update",
+            {"task_id": self.ta.id, "patch": {"title": "task wins"}})
+        self.assertEqual(updated["project_id"], self.pa.id)
+        self.assertEqual(updated["title"], "task wins")
+        # The stale hint is not a second grant: another task stays denied.
+        await self._assert_denied(
+            stale, "task.update",
+            {"task_id": self.tb.id, "patch": {"title": "cross"}})
+
     async def test_project_name_is_accepted_as_its_own_id(self):
         """A model that copies ``project.name`` must not be locked out.
 

@@ -840,10 +840,23 @@ class App:
         return data
 
     def _require_own_project(self, principal: Principal) -> str:
+        """Resolve the unit's effective project from its owning task.
+
+        The token's ``project_id`` is an admission-time hint.  Workers can be
+        registered before their task binding is known, and an older supervisor
+        record may still carry a stale project after a task is moved.  The
+        task is the resource the worker was actually spawned for, so its
+        project is authoritative whenever that binding exists.
+        """
+        task_id = self._principal_task_id(principal)
+        if task_id:
+            task = self.projects.task_get(str(task_id))
+            if task.project_id:
+                return str(task.project_id)
         project_id = principal.project_id
-        if not project_id:
-            raise Denied(f"{principal.id} has no project scope")
-        return str(project_id)
+        if project_id:
+            return str(project_id)
+        raise Denied(f"{principal.id} has no project scope")
 
     def _resolve_project_ref(self, ref: str) -> str:
         """Map a project id *or* a unique project name to its id.
