@@ -29,10 +29,12 @@ import { api } from '../../api/client';
 import { t } from '../../i18n';
 import {
   addLocalChat,
+  clearChatSteps,
   removeChatMessage,
   useStore,
   type ChatMessage,
   type SfoState,
+  type ToolCall,
 } from '../../state/store';
 import { toastError } from '../../ui/toast';
 import type { ScreenProps } from '../types';
@@ -46,6 +48,17 @@ const selStream = (s: SfoState): SfoState['stream'] => s.stream;
 const selTyping = (s: SfoState): boolean => s.typing;
 const selConfig = (s: SfoState): SfoState['config'] => s.config;
 const selSse = (s: SfoState): SfoState['sse'] => s.sse;
+const selChatSteps = (s: SfoState): SfoState['chatSteps'] => s.chatSteps;
+
+/** Live `chat.step` rows → the same shape `MessageView` renders for meta.tools. */
+function stepsForView(steps: SfoState['chatSteps']): ToolCall[] {
+  return steps.map((step) => ({
+    tool: step.tool,
+    name: step.tool,
+    args: { summary: step.summary },
+    state: step.ok ? 'done' : 'error',
+  }));
+}
 
 export default function ChatScreen(_props: ScreenProps): ReactNode {
   const messages = useStore(selMessages);
@@ -53,6 +66,7 @@ export default function ChatScreen(_props: ScreenProps): ReactNode {
   const typing = useStore(selTyping);
   const config = useStore(selConfig);
   const sse = useStore(selSse);
+  const chatSteps = useStore(selChatSteps);
   const isWide = useMediaQuery('(min-width: 1180px)');
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
@@ -71,6 +85,7 @@ export default function ChatScreen(_props: ScreenProps): ReactNode {
     if (!value || sending) return;
     setSending(true);
     setDraft('');
+    clearChatSteps();
     const tempId = `tmp-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
     addLocalChat({ id: tempId, role: 'user', text: value, ts: Date.now() });
     try {
@@ -150,7 +165,15 @@ export default function ChatScreen(_props: ScreenProps): ReactNode {
             >
               <ChatMessageList>
                 {messages.map((message) => <MessageView key={message.id} message={message} />)}
-                {stream.active ? <StreamView text={stream.text} /> : null}
+                {stream.active ? (
+                  <StreamView
+                    text={stream.text}
+                    steps={stepsForView(chatSteps)}
+                  />
+                ) : null}
+                {!stream.active && chatSteps.length ? (
+                  <StreamView text="" steps={stepsForView(chatSteps)} />
+                ) : null}
                 {typing && !stream.active ? <TypingView /> : null}
               </ChatMessageList>
             </ChatLayout>

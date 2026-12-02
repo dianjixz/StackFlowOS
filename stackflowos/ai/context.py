@@ -112,19 +112,28 @@ def trim_messages(messages: list[dict], limit: int, *,
         return _estimate(original, tools_tokens)
 
     # 2) Drop the oldest non-system messages.  Keep at least system + newest.
+    #    Removals always take a whole group: an ``assistant`` with ``tool_calls``
+    #    plus every ``tool`` response it owns (a half group is a 400 from the
+    #    gateway).
     while size() > budget and len(original) > 2:
         index = 1
-        removed = 1
         message = original[index]
-        if (isinstance(message, dict)
+        if isinstance(message, dict) and message.get("role") == "tool":
+            # Leading orphan results: their call was already dropped earlier.
+            removed = 1
+            while index + removed < len(original) \
+                    and isinstance(original[index + removed], dict) \
+                    and original[index + removed].get("role") == "tool":
+                removed += 1
+        elif (isinstance(message, dict)
                 and message.get("role") == "assistant"
-                and message.get("tool_calls")
-                and index + 1 < len(original)
-                and isinstance(original[index + 1], dict)
-                and original[index + 1].get("role") == "tool"):
-            removed = 2  # never orphan a tool result
-        elif isinstance(message, dict) and message.get("role") == "tool":
-            # A stray tool message: drop it alone.
+                and message.get("tool_calls")):
+            removed = 1
+            while index + removed < len(original) \
+                    and isinstance(original[index + removed], dict) \
+                    and original[index + removed].get("role") == "tool":
+                removed += 1
+        else:
             removed = 1
         del original[index:index + removed]
         result.dropped += removed
@@ -143,6 +152,72 @@ def trim_messages(messages: list[dict], limit: int, *,
     return result
 
 
+def sanitize_tool_sequence(messages: list[dict]) -> tuple[list[dict], int]:
+    """Drop dangling ``tool`` messages and unmatched ``tool_calls`` entries.
+
+    OpenAI-compatible gateways reject the *whole request* with 400 when a
+    ``tool`` message has no preceding ``tool_calls`` (or when a call has no
+    response): "Messages with role 'tool' must be a response to a preceding
+    message with 'tool_calls'".  Trimming, compaction and history restore can
+    all cut a pair in half, so every provider call is sanitised here.
+
+    Returns ``(messages, dropped)`` where ``dropped`` counts dangling results
+    removed plus unmatched calls trimmed; new message dicts are returned and the
+    input list/dicts are not mutated.
+    """
+    out: list[dict] = []
+    dropped = 0
+    pending: set[str] = set()
+    pending_index: int | None = None
+
+    def close_group() -> None:
+        """Remove the calls of the open group that never got a response."""
+        nonlocal dropped, pending_index
+        if pending and pending_index is not None and pending_index < len(out):
+            owner = out[pending_index]
+            calls = owner.get("tool_calls") or []
+            kept = [call for call in calls
+                    if str((call or {}).get("id") or "") not in pending]
+            dropped += len(calls) - len(kept)
+            if kept:
+                owner["tool_calls"] = kept
+            else:
+                owner.pop("tool_calls", None)
+                if not str(owner.get("content") or "").strip():
+                    # Nothing left to say: the whole turn message goes, but it
+                    # is not counted twice (the call above already was).
+                    out.pop(pending_index)
+        pending.clear()
+        pending_index = None
+
+    for raw in messages or []:
+        if not isinstance(raw, dict):  # pragma: no cover - caller contract
+            continue
+        message = dict(raw)
+        role = str(message.get("role") or "")
+        if role == "tool":
+            call_id = str(message.get("tool_call_id") or "")
+            if call_id and call_id in pending:
+                pending.discard(call_id)
+                out.append(message)
+            else:
+                dropped += 1          # orphan result: its call is already gone
+            continue
+        close_group()
+        if role == "assistant" and message.get("tool_calls"):
+            calls = [dict(call) for call in message["tool_calls"]
+                     if isinstance(call, dict)]
+            if calls:
+                message["tool_calls"] = calls
+                pending = {str(call.get("id") or "") for call in calls}
+                pending_index = len(out)
+            else:
+                message.pop("tool_calls", None)
+        out.append(message)
+    close_group()
+    return out, dropped
+
+
 __all__ = [
     "MESSAGE_CHARS",
     "MESSAGE_TOKENS",
@@ -151,5 +226,6 @@ __all__ = [
     "TOOL_RESULT_TOKENS",
     "TrimResult",
     "estimate_tools_tokens",
+    "sanitize_tool_sequence",
     "trim_messages",
 ]

@@ -40,7 +40,8 @@ from urllib.request import Request, urlopen
 
 from ..errors import BadRequest, SfoError, Unavailable
 from ..util.logging import get_logger
-from .context import estimate_tools_tokens, trim_messages
+from .context import (estimate_tools_tokens, sanitize_tool_sequence,
+                      trim_messages)
 from .limits import CircuitBreaker, RateLimited, RateLimiter
 from .telemetry import (
     BudgetExceeded,
@@ -455,9 +456,17 @@ class BaseProvider:
             _log.info("context trimmed for %s: %d -> %d tokens (limit %d)",
                       self.model, trimmed.tokens_before,
                       trimmed.tokens_after, trimmed.limit)
-        estimate = (estimate_messages_tokens(trimmed.messages)
+        # Never hand a provider a dangling tool message: trimming (or a
+        # restored/compacted history) can cut an assistant ``tool_calls`` /
+        # ``tool`` pair in half, and OpenAI-compatible gateways reject the whole
+        # request with 400.
+        messages_in, dropped = sanitize_tool_sequence(trimmed.messages)
+        if dropped:
+            _log.warning("dropped %d dangling tool message(s) before %s/%s",
+                         dropped, self.name, self.model)
+        estimate = (estimate_messages_tokens(messages_in)
                     + estimate_tools_tokens(tools))
-        return trimmed.messages, max(1, estimate)
+        return messages_in, max(1, estimate)
 
     def _check_budget(self, project_id: str | None,
                       prompt_estimate: int) -> None:

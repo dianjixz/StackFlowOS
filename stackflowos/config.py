@@ -161,6 +161,8 @@ class OperatorCfg:
     """
 
     #: Tool-decide-tool steps allowed in one assistant turn.
+    #: 0 means "no step cap": the loop then runs until the model answers,
+    #: the turn hits its wall-clock breaker, or it repeats itself.
     max_tool_steps: int = 12
     #: Commands the assistant shell may start (basename match).
     shell_commands: list[str] = field(default_factory=lambda: [
@@ -779,8 +781,8 @@ def _validate_section(name: str, section: Any) -> None:
         if not (256 <= section.audit_max_field_chars <= 65536):
             raise ConfigError("security.audit_max_field_chars out of range")
     elif name == "operator":
-        if not (1 <= section.max_tool_steps <= 64):
-            raise ConfigError("operator.max_tool_steps out of range (1..64)")
+        if not (0 <= section.max_tool_steps <= 64):
+            raise ConfigError("operator.max_tool_steps out of range (0..64; 0 = unlimited)")
         if not section.shell_commands or any(
                 not isinstance(item, str) or not item.strip()
                 for item in section.shell_commands):

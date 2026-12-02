@@ -230,6 +230,16 @@ export interface SfoState {
   stats: Record<string, any>;
   stream: StreamState;
   typing: boolean;
+  /** Live tool steps of the turn in flight (`chat.step` events). */
+  chatSteps: ChatStep[];
+}
+
+/** One tool invocation the assistant made during the current turn. */
+export interface ChatStep {
+  step: number;
+  tool: string;
+  ok: boolean;
+  summary: string;
 }
 
 const initialState: SfoState = {
@@ -252,6 +262,7 @@ const initialState: SfoState = {
   stats: {},
   stream: { active: false, text: '', startedAt: 0, messageId: null },
   typing: false,
+  chatSteps: [],
 };
 
 export const MAX_EVENTS = 300;
@@ -445,7 +456,59 @@ export function removeChatMessage(id: string): void {
 }
 
 export function resetStream(): void {
-  setState({ stream: { active: false, text: '', startedAt: 0, messageId: null }, typing: false });
+  if (deltaTimer !== null) {
+    window.clearTimeout(deltaTimer);
+    deltaTimer = null;
+  }
+  deltaPending = '';
+  setState({
+    stream: { active: false, text: '', startedAt: 0, messageId: null },
+    typing: false,
+    chatSteps: [],
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* streaming coalescing                                                */
+/* ------------------------------------------------------------------ */
+
+/** Tokens arrive at tens per second; one render per token wedges the tab. */
+const DELTA_FLUSH_MS = 70;
+/** Kept for the live timeline only; the durable list is in the message meta. */
+const MAX_CHAT_STEPS = 40;
+
+let deltaPending = '';
+let deltaMessageId: string | null = null;
+let deltaStartedAt = 0;
+let deltaTimer: number | null = null;
+
+function flushDeltas(): void {
+  deltaTimer = null;
+  const text = deltaPending;
+  if (!text) return;
+  deltaPending = '';
+  const active = state.stream.active;
+  setState({
+    typing: false,
+    stream: {
+      active: true,
+      startedAt: active ? state.stream.startedAt : (deltaStartedAt || Date.now()),
+      text: (active ? state.stream.text : '') + text,
+      messageId: active ? state.stream.messageId : deltaMessageId,
+    },
+  });
+}
+
+function queueDelta(text: string, messageId: string | null): void {
+  if (!text) return;
+  if (!deltaPending) deltaStartedAt = Date.now();
+  deltaPending += text;
+  if (messageId && deltaMessageId === null) deltaMessageId = messageId;
+  if (deltaTimer === null) deltaTimer = window.setTimeout(flushDeltas, DELTA_FLUSH_MS);
+}
+
+export function clearChatSteps(): void {
+  if (state.chatSteps.length) setState({ chatSteps: [] });
 }
 
 /* ------------------------------------------------------------------ */
@@ -488,21 +551,27 @@ export function applyEvent(event: SfoEvent): void {
       return;
     }
     if (data.delta) {
-      const active = state.stream.active;
-      setState({
-        typing: false,
-        stream: {
-          active: true,
-          startedAt: active ? state.stream.startedAt : Date.now(),
-          text: (active ? state.stream.text : '') + String(data.delta),
-          messageId: active ? state.stream.messageId : ((data.message_id || data.id || null) as string | null),
-        },
-        events: dedupeEvents([...state.events, event]),
-        lastSeq: seq || state.lastSeq,
-      });
+      queueDelta(String(data.delta),
+                 (data.message_id || data.id || null) as string | null);
+      setState({ events: dedupeEvents([...state.events, event]), lastSeq: seq || state.lastSeq });
       return;
     }
     setState({ events: dedupeEvents([...state.events, event]), lastSeq: seq || state.lastSeq });
+    return;
+  }
+
+  if (type === 'chat.step') {
+    const step = {
+      step: Number(data.step) || 0,
+      tool: String(data.tool || ''),
+      ok: data.ok !== false,
+      summary: String(data.summary || ''),
+    };
+    setState({
+      chatSteps: [...state.chatSteps, step].slice(-MAX_CHAT_STEPS),
+      events: dedupeEvents([...state.events, event]),
+      lastSeq: seq || state.lastSeq,
+    });
     return;
   }
 

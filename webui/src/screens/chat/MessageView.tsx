@@ -67,12 +67,14 @@ export function MessageView({ message }: { message: ChatMessageData }): ReactNod
 }
 
 /** The ephemeral assistant draft while tokens are still arriving. */
-export function StreamView({ text }: { text: string }): ReactNode {
+export function StreamView({ text, steps }: { text: string; steps?: ToolCall[] }): ReactNode {
+  const live = steps || [];
   return (
     <ChatMessage
       sender="assistant"
       avatar={<Avatar name={t('chat.assistant')} size="sm" />}
     >
+      {live.length ? <ToolCards calls={live} /> : null}
       <ChatMessageBubble
         variant="ghost"
         metadata={<ChatMessageMetadata footer={t('chat.stream.live')} />}

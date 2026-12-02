@@ -125,7 +125,7 @@ export function OperatorPane(): ReactNode {
               onChange={setMaxSteps}
               step={1}
               isIntegerOnly
-              min={1}
+              min={0}
               max={64}
               isDisabled={!canWrite}
               isReadOnly={!canWrite}

@@ -42,6 +42,13 @@ MAX_CHAT_STEPS = 12
 #: Wall-clock budget for the whole turn; each provider call has its own timeout,
 #: this only stops a slow model from stacking six of them.
 CHAT_LOOP_BUDGET_S = 240.0
+#: Wall-clock budget used when the operator sets the step cap to 0.  With no
+#: step limit the loop still needs a circuit breaker, so it widens from a
+#: per-turn budget to one hour rather than running truly forever.
+CHAT_LOOP_UNLIMITED_BUDGET_S = 3600.0
+#: range() stop value standing in for no step limit.
+_UNBOUNDED_STEPS = 10 ** 9
+
 #: Upper bound on one tool result fed back to the model (chars).
 TOOL_RESULT_CHARS = 6000
 
@@ -185,6 +192,9 @@ class ChatService:
         self._messages: list[ChatMessage] = []
         self._tasks: set[asyncio.Task] = set()
         self._closed = False
+        #: Tool steps of the turn in flight; persisted on the reply's ``meta``
+        #: so the transcript keeps the audit trail after a refresh.
+        self._turn_steps: list[dict] = []
         #: Usage from the most recent provider response in this assistant.
         #: Provider-reported counts are exposed; estimator-filled values remain
         #: available to budgets but are reported as unavailable in the UI.
@@ -283,6 +293,7 @@ class ChatService:
     async def _reply(self, user_msg: ChatMessage) -> None:
         if self._closed:
             return
+        self._turn_steps = []
         reply_id = _mid()
         await self._emit_delta(reply_id, "", role="assistant", typing=True)
         streamed: list[str] = []
@@ -313,12 +324,17 @@ class ChatService:
         elif streamed_text and streamed_text.endswith(answer):
             # A tool step streamed its preamble before the final answer: the
             # bubble already ends with ``answer``, replaying it would double it.
-            return
+            # (Persist anyway — returning here used to drop the reply from the
+            # transcript, so a refresh made it look "lost".)
+            pass
         else:
             await self._stream(answer, reply_id)
+        meta: dict = {}
+        if self._turn_steps:
+            meta["tools"] = list(self._turn_steps)
         await self._append(ChatMessage(
             id=reply_id, role="assistant", text=answer, ts=_now_ms(),
-            agent_id="agent-assistant",
+            agent_id="agent-assistant", meta=meta,
         ))
 
     async def _stream(self, text: str, message_id: str) -> None:
@@ -1068,7 +1084,12 @@ class ChatService:
 
     # -- the assistant as a real agent -----------------------------------
     def _loop_max_steps(self) -> int:
-        """Steps allowed per turn (``operator.max_tool_steps`` by default)."""
+        """Steps allowed per turn (``operator.max_tool_steps`` by default).
+
+        ``0`` is the documented "unlimited" value and is returned as-is; the
+        caller turns it into :data:`_UNBOUNDED_STEPS` plus a wider wall-clock
+        budget instead of clamping it to 1.
+        """
         configured = None
         config = getattr(self.app, "config", None)
         operator_cfg = getattr(config, "operator", None)
@@ -1079,7 +1100,7 @@ class ChatService:
                                 if configured is not None else MAX_CHAT_STEPS))
         except (TypeError, ValueError):
             value = MAX_CHAT_STEPS
-        return max(1, min(64, value))
+        return 0 if value <= 0 else max(1, min(64, value))
 
     def _operator_runner(self) -> Any:
         return (getattr(self.app, "operator_tool", None)
@@ -1108,11 +1129,15 @@ class ChatService:
         tools = native_tool_schemas() if native else None
         known = tool_names()
         limit = self._loop_max_steps()
-        deadline = time.monotonic() + CHAT_LOOP_BUDGET_S
+        # limit == 0 means "no step cap"; the wall-clock breaker stays, only
+        # widened, so an unlimited turn cannot pin the process forever.
+        budget = CHAT_LOOP_BUDGET_S if limit > 0 else CHAT_LOOP_UNLIMITED_BUDGET_S
+        stop = limit if limit > 0 else _UNBOUNDED_STEPS
+        deadline = time.monotonic() + budget
         last_signature: tuple | None = None
         last_summary = ""
         last_tool: tuple[str, dict, dict] | None = None
-        for step in range(1, limit + 1):
+        for step in range(1, stop + 1):
             if self._closed:
                 return last_summary or "（会话已关闭）"
             if time.monotonic() > deadline:
@@ -1297,6 +1322,12 @@ class ChatService:
 
     async def _emit_step(self, step: int, tool: str, args: dict, ok: bool,
                          summary: str) -> None:
+        self._turn_steps.append({
+            "step": step, "tool": tool, "name": tool,
+            "args": dict(args or {}),
+            "state": "done" if ok else "error",
+            "summary": _clip(str(summary or ""), 200),
+        })
         try:
             self.eventlog.append("chat.step", {
                 "step": step, "tool": tool, "ok": ok,

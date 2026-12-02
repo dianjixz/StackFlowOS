@@ -521,3 +521,30 @@
   无页面错误；全量 **1496 passed / 1 failed / 3 skipped**（红仍是 HEAD 就红的 `test_front_i18n`）。
 - 待 operator：`systemctl --user restart stackflowos-hub.service`（当前 hub 启动于 17:18，
   代码与配置段都早于本次改动），重启后默认 12 步，可在设置页改。
+
+### 18:54–19:20 对话界面三个问题：400、丢消息、卡死 + 看不到步骤
+- 现象（operator 18:54）：①Ctrl+Shift+R 后网页丢一条消息；②助手工作时网页无响应、整个界面不能操作；
+  ③更早的 18:58 直接吐 `LLM HTTP 400: Messages with role 'tool' must be a response to a preceding
+  message with 'tool_calls'`；④看不到"想了什么/用了什么工具"。
+- 400 根因（有日志为证）：`18:57–18:58` 连续 `context trimmed ... 82653 -> 63239 tokens`，
+  `trim_messages` 从 index 1 往后删消息时只对"assistant+紧邻一个 tool"特判，多调用组或 orphan 时
+  会把 `assistant(tool_calls)` 与它的 `tool` 响应拆开；gateway 于是整请求 400。
+  修法两层：`trim_messages` 按**整组**删除（assistant 的全部 tool 响应一起走，orgy 前导 tool 整块丢）；
+  新增 `ai/context.py::sanitize_tool_sequence()`，在 `BaseProvider._prepare()` 里对每次请求做最后一道
+  清洗（orphan tool 丢弃、无响应的 tool_call 裁掉、尾部悬挂调用删除）。真 gateway 实测：带 orphan tool
+  的请求现在返回 "OK" 而不是 400（日志有 `dropped 1 dangling tool message(s)`）。
+- 丢消息根因：`_reply()` 里 `streamed_text.endswith(answer)` 分支原本 `return`，
+  **跳过了 `_append`** —— 工具步骤的前导话已经把答案流出去时，助手消息从不落盘，刷新就"丢一条"。
+  改为只跳过重复 stream、照常持久化。
+- 卡死根因：`chat.delta` 每个 token 一次 `setState` → 整个聊天页重渲染（长会话上万节点）。
+  与 pi 屏同一个病：`store.ts` 增加 `queueDelta()`（70ms 合并 flush）。
+- 看不到步骤：后端一直写 `chat.step`，但前端零监听、且助手消息 `_append` 不带 `meta`。
+  现在：`_reply` 把本轮每步（tool/args/state/summary）写进 `meta.tools`（刷新后仍在消息里）；
+  `store.ts` 新增 `chatSteps` 切片消费 `chat.step`；聊天页在流式期间用同一套 `ToolCards` 渲染实时步骤，
+  收到消息后清空。`MessageView` 早在读 `meta.tools`，这一步只是把数据补上。
+- 测试：`tests/test_ai_tool_sequence.py`（10 例：清洗/裁剪成组/Provider 边界）、
+  `tests/test_front_chat_steps.py`（4 例：合并、chat.step、meta.tools、流式渲染）、
+  `tests/test_chat_agent_loop.py` +1 例（"整段已流出也必须落盘"）。
+  全量 **1512 passed / 1 failed / 3 skipped**（红仍是 `test_front_i18n`）。
+- 说明：工作树里同时有并行 agent 在改 `operator.max_tool_steps = 0 表示不限制`（config/chat/设置页文案），
+  本次提交一并带上（全量测试已覆盖该分支）。

@@ -9,8 +9,10 @@ model stopped, and an honest message when the step budget runs out.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -195,12 +197,29 @@ class ChatAgentLoopTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_an_invalid_step_budget_is_refused(self):
         from stackflowos.errors import SfoError
-        for bad in (0, 65, -3):
+        for bad in (65, -3):
             with self.subTest(value=bad):
                 with self.assertRaises(SfoError):
                     await self.app.update_config(
                         {"operator": {"max_tool_steps": bad}})
         self.assertEqual(self.app.chat._loop_max_steps(), 12)
+
+    async def test_zero_steps_means_no_cap(self):
+        # 0 is the documented "unlimited" value: it must survive config
+        # validation, reach the loop as 0, and let a long run finish instead of
+        # being clamped to 1 step.
+        await self.app.update_config({"operator": {"max_tool_steps": 0}})
+        self.assertEqual(self.app.chat._loop_max_steps(), 0)
+
+        provider = NativeProvider(
+            [call(f"c{i}", "unit_list", kind=f"k{i}") for i in range(20)]
+            + ["查完了。"])
+        self.app.chat.provider = provider
+        answer = await self.app.chat._llm_reply("一直查下去")
+
+        self.assertIn("查完了", answer)
+        self.assertNotIn("已达到工具步数上限", answer)
+        self.assertEqual(len(self.events("chat.step")), 20)
 
     async def test_a_failing_tool_is_observed_not_fatal(self):
         provider = NativeProvider([
@@ -237,6 +256,54 @@ class ChatAgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.app.operator_tool = None
         answer = await self.app.chat._llm_reply("你好")
         self.assertIn("我在", answer)
+
+    # -- persistence ------------------------------------------------------
+    async def test_a_fully_streamed_reply_is_still_persisted(self):
+        """Regression: an early return dropped the reply from the transcript.
+
+        2026-12-02 operator report: after Ctrl+Shift+R one message was missing.
+        ``_reply`` streamed the tool step's preamble, then the final answer's
+        chunks were already a suffix of the stream — and the method returned
+        before ``_append``, so the server never stored the assistant message.
+        """
+        answer = "已经修好了。"
+
+        class StreamingProvider:
+            name = "scripted-native"
+            model = "scripted-native"
+
+            def __init__(self):
+                self.responses = [
+                    LLMResult(text="", tool_calls=[ToolCall("c1", "unit_list")]),
+                    LLMResult(text=answer),
+                ]
+
+            async def chat_with_tools(self, messages, tools=None, *,
+                                      on_delta=None, **kwargs):
+                item = self.responses.pop(0)
+                if on_delta is not None and item.text:
+                    await on_delta({"type": "text", "text": item.text})
+                return item
+
+            async def ping(self):
+                return {"ok": True, "provider": self.name}
+
+        self.app.chat.provider = StreamingProvider()
+        await self.app.chat.send_user("修一下")
+
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            history = self.app.chat.history(10)
+            if history and history[-1]["role"] == "assistant":
+                break
+            await asyncio.sleep(0.05)
+        history = self.app.chat.history(10)
+        self.assertEqual(history[-1]["role"], "assistant")
+        self.assertEqual(history[-1]["text"], answer)
+        # The step audit travels with the message, so a refresh keeps it.
+        tools = (history[-1].get("meta") or {}).get("tools") or []
+        self.assertEqual([item["tool"] for item in tools], ["unit.list"])
+        self.assertEqual(tools[0]["state"], "done")
 
     # -- unit.list filters ------------------------------------------------
     async def test_unit_list_accepts_a_tier_word_in_kind(self):
