@@ -610,7 +610,7 @@ class OperatorTools:
                 "approval": "denied", "error": "cwd is not a directory",
             })
             raise BadRequest(f"cwd is not a directory: {cwd}")
-        self._validate_shell_command(command, operator_cfg)
+        self._validate_shell_command(command, operator_cfg, cwd)
         writable = [default_root]
         state_dir = getattr(paths, "state_dir", None)
         if state_dir:
@@ -638,7 +638,8 @@ class OperatorTools:
         })
         return result
 
-    def _validate_shell_command(self, command: str, cfg: Any) -> None:
+    def _validate_shell_command(self, command: str, cfg: Any,
+                               cwd: Any = None) -> None:
         """Fail closed unless the command is one whitelisted simple command."""
         allowed = {
             str(item).strip() for item in (
@@ -681,16 +682,79 @@ class OperatorTools:
                 f"({', '.join(sorted(allowed))})")
         dangerous = re.compile(
             r"(?is)(?<![A-Za-z0-9_])"
-            r"(sudo|su|curl|wget|ssh|scp|rm|dd|mkfs)"
+            r"(sudo|su|curl|wget|ssh|scp|dd|mkfs)"
             r"(?![A-Za-z0-9_])|"
             r"git\s+(push|reset\s+--hard|clean\s+-[a-z]*f)|"
             r"chmod\s+777")
+        from ..security.capabilities import DANGEROUS_PATTERNS
+        if any(pattern.search(command) for pattern in DANGEROUS_PATTERNS):
+            self._log_shell({
+                "tool": "shell.exec", "command": command,
+                "approval": "denied",
+                "error": "command matches a hard-denied system command",
+            })
+            raise BadRequest(
+                "command matches a hard-denied system command")
+        if executable == "rm" and cwd is not None:
+            self._validate_del_targets(tokens[1:], cwd)
         if dangerous.search(command):
             self._log_shell({
                 "tool": "shell.exec", "command": command,
                 "approval": "denied", "error": "dangerous command pattern",
             })
             raise BadRequest("command matches a hard-denied operator pattern")
+
+    def _validate_del_targets(self, targets: list, cwd: Any) -> None:
+        from pathlib import Path
+
+        from ..security.capabilities import is_within
+        paths = getattr(self.app.config, "paths", None)
+        roots = []
+        for value in (getattr(paths, "root", None),
+                      getattr(paths, "state_dir", None)):
+            if not value:
+                continue
+            try:
+                roots.append(Path(str(value)).expanduser().resolve())
+            except (OSError, RuntimeError, ValueError):
+                continue
+        if not roots:
+            return
+        for token in targets:
+            text = str(token or "")
+            if not text or text.startswith("-"):
+                continue
+            literal = text.split("*")[0].split("?")[0].split("[")[0]
+            if not literal:
+                continue
+            candidate = Path(literal).expanduser()
+            if not candidate.is_absolute():
+                candidate = Path(str(cwd)) / candidate
+            try:
+                target = candidate.resolve()
+            except (OSError, RuntimeError, ValueError):
+                self._log_shell({
+                    "tool": "shell.exec", "command": text,
+                    "approval": "denied", "error": "target is unresolvable",
+                })
+                raise BadRequest(
+                    "target could not be resolved: " + text) from None
+            if any(target == root for root in roots):
+                self._log_shell({
+                    "tool": "shell.exec", "command": text,
+                    "approval": "denied", "error": "target is workspace root",
+                })
+                raise BadRequest(
+                    "may not remove the operator workspace root: "
+                    + str(target))
+            if not any(is_within(target, root) for root in roots):
+                self._log_shell({
+                    "tool": "shell.exec", "command": text,
+                    "approval": "denied", "error": "target outside workspace",
+                })
+                raise BadRequest(
+                    "targets must stay inside the operator workspace: "
+                    + str(target))
 
     def _log_shell(self, payload: dict) -> str:
         """Append one redacted JSON line and return its durable path."""

@@ -37,3 +37,16 @@ body {
   height: 100%;
   min-height: 0;
 }
+/* The model reasoning is prose with real newlines. The Text primitive sets no
+   white-space, so without this every line collapsed into one dense blob. */
+.sfo-thinking {
+  max-height: 16rem;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: var(--spacing-2) var(--spacing-3);
+  background: var(--color-background-muted);
+  border-radius: var(--radius-element);
+  font-family: var(--font-family-code);
+  font-size: var(--font-size-xs);
+}

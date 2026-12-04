@@ -283,5 +283,47 @@ class OperatorProjectReadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["data"]["content"], text)
 
 
+class OperatorRemoveTests(unittest.IsolatedAsyncioTestCase):
+    """Removal is allowed, but only inside the operator workspace."""
+
+    async def asyncSetUp(self):
+        self._tmp = tempfile.TemporaryDirectory(
+            dir=str(REPO / ".stackflowos" / "tmp"))
+        self.tmp = Path(self._tmp.name)
+        self.app = App(Config.load(root=self.tmp, state_dir=self.tmp / "state"))
+        await self.app.start()
+
+    async def asyncTearDown(self):
+        await self.app.stop()
+        self._tmp.cleanup()
+
+    async def test_remove_inside_workspace_is_allowed(self):
+        victim = self.tmp / "victim.txt"
+        victim.write_text("bye", "utf-8")
+        result = await self.app.operator_tool("shell.exec", {
+            "command": "rm -f victim.txt", "cwd": str(self.tmp)})
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["data"]["exit_code"], 0)
+        self.assertFalse(victim.exists())
+
+    async def test_remove_outside_workspace_is_denied(self):
+        result = await self.app.operator_tool("shell.exec", {
+            "command": "rm -f /etc/hostname", "cwd": str(self.tmp)})
+        self.assertFalse(result["ok"])
+        self.assertIn("workspace", result["error"])
+
+    async def test_remove_of_workspace_root_is_denied(self):
+        result = await self.app.operator_tool("shell.exec", {
+            "command": "rm -rf .", "cwd": str(self.tmp)})
+        self.assertFalse(result["ok"])
+        self.assertIn("root", result["error"])
+
+    async def test_remove_rf_on_root_stays_hard_denied(self):
+        result = await self.app.operator_tool("shell.exec", {
+            "command": "rm -rf /", "cwd": str(self.tmp)})
+        self.assertFalse(result["ok"])
+        self.assertIn("hard-denied", result["error"])
+
+
 if __name__ == "__main__":
     unittest.main()

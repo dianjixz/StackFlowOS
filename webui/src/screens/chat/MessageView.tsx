@@ -28,20 +28,28 @@ function toolStatus(value: unknown): 'complete' | 'running' | 'error' | undefine
 }
 
 /** Collapsed, secondary rendering of the model's reasoning. */
-function ThinkingBlock({ text }: { text: string }): ReactNode {
+function ThinkingBlock({ text, isLive }: { text: string; isLive?: boolean }): ReactNode {
   const thinking = String(text || '').trim();
   if (!thinking) return null;
+  // The reasoning is prose: keep the author's paragraph breaks and scroll it
+  // inside a bounded box instead of clamping the tail away.
+  const preview = thinking.split('\n').find((line) => line.trim()) || '';
   return (
     <Collapsible
       trigger={(
         <HStack gap={1.5} align="center">
-          <Text size="xsm" color="secondary">{t('chat.thinking.title')}</Text>
+          <Text size="xsm" color="secondary">
+            {isLive ? t('chat.thinking.live') : t('chat.thinking.title')}
+          </Text>
           <Text size="xsm" color="secondary">{t('chat.thinking.chars', { n: thinking.length })}</Text>
+          {preview ? (
+            <Text size="xsm" color="secondary" maxLines={1}>{preview}</Text>
+          ) : null}
         </HStack>
       )}
       defaultIsOpen={false}
     >
-      <Text size="sm" color="secondary" maxLines={40}>{thinking}</Text>
+      <div className="sfo-thinking">{thinking}</div>
     </Collapsible>
   );
 }
@@ -100,7 +108,7 @@ export function StreamView({ text, steps, reasoning }:
       avatar={<Avatar name={t('chat.assistant')} size="sm" />}
     >
       {live.length ? <ToolCards calls={live} /> : null}
-      <ThinkingBlock text={thinking} />
+      <ThinkingBlock text={thinking} isLive />
       <ChatMessageBubble
         variant="ghost"
         metadata={<ChatMessageMetadata footer={t('chat.stream.live')} />}

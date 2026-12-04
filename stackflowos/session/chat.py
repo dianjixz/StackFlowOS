@@ -33,6 +33,8 @@ from ..util.logging import get_logger
 from ..ai.llm import attach_runtime, complete, supports_native_tools
 from ..ai.providers import internal_tool_name, provider_tool_name
 from ..ai.types import ToolCall, Usage, coerce_tool_calls
+from . import chat_context
+from .chat_context import ChatSummary
 from .operator import catalog_text, native_tool_schemas, tool_names
 
 MAX_HISTORY = 200
@@ -190,6 +192,9 @@ class ChatService:
         self.state_path = Path(state_path)
         self.log = logger or get_logger("chat")
         self._messages: list[ChatMessage] = []
+        #: Rolling summary of the turns that no longer fit in the prompt tail.
+        self._summary = ChatSummary()
+        self._compacting = False
         self._tasks: set[asyncio.Task] = set()
         self._closed = False
         #: Tool steps of the turn in flight; persisted on the reply's ``meta``
@@ -216,6 +221,7 @@ class ChatService:
     # -- lifecycle --------------------------------------------------------
     async def start(self) -> None:
         data = read_json(self.state_path, default={"messages": []}) or {}
+        self._summary = ChatSummary.from_state(data)
         for raw in (data.get("messages") or [])[-MAX_HISTORY:]:
             try:
                 self._messages.append(ChatMessage(
@@ -258,8 +264,12 @@ class ChatService:
             limit = 0
         usage = self._last_usage
         measured = bool(usage.reported and usage.total > 0)
+        summary = self._summary
         return {
             "context_used": usage.total if measured else None,
+            "summary_folded": int(getattr(summary, "folded", 0) or 0),
+            "summary_chars": len(getattr(summary, "text", "") or ""),
+            "summary_ts": int(getattr(summary, "ts", 0) or 0),
             "context_limit": limit or None,
             "turn": sum(1 for message in self._messages
                         if message.role == "user"),
@@ -317,6 +327,7 @@ class ChatService:
             streamed.append(chunk)
             await self._emit_delta(reply_id, chunk, role="assistant")
 
+        await self._maybe_compact()
         try:
             answer = await self._compose(user_msg.text, on_delta=on_delta)
         except SfoError as exc:
@@ -386,7 +397,8 @@ class ChatService:
 
     def _save(self) -> None:
         try:
-            write_json(self.state_path, {"messages": [m.to_dict() for m in self._messages]})
+            write_json(self.state_path, chat_context.state_payload(
+                [m.to_dict() for m in self._messages], self._summary))
         except Exception:
             self.log.exception("could not persist chat history")
 
@@ -870,28 +882,76 @@ class ChatService:
                 "这些之外的事我做不到，也不会假装做了。"
                 "想要更自由的理解与规划，先在设置里配置 OpenAI 兼容端点。")
 
-    def _prompt_history(self, *, limit: int = 16,
-                        char_budget: int = 9000) -> list[dict]:
-        """Recent turns, newest-first budgeted, returned oldest-first.
+    # -- rolling summary memory -------------------------------------------
+    def _rows(self) -> list[dict]:
+        return [message.to_dict() for message in self._messages]
 
-        The previous implementation sent only the current user sentence to
-        the model, so the dialog had no conversational memory at all.
-        """
-        selected: list[dict] = []
-        used = 0
-        for message in reversed(self._messages[-limit:]):
-            if message.role not in ("user", "assistant"):
-                continue
-            content = (message.text or "").strip()
-            if not content:
-                continue
-            content = content[:1800]
-            if used + len(content) > char_budget and selected:
-                break
-            selected.append({"role": message.role, "content": content})
-            used += len(content)
-        selected.reverse()
-        return selected
+    def memory_state(self) -> dict:
+        rows = self._rows()
+        summary = self._summary
+        return {
+            "summary_chars": len(summary.text or ""),
+            "summary_folded": int(summary.folded or 0),
+            "summary_up_to": summary.up_to,
+            "live_tokens": chat_context.live_tokens(rows, summary),
+            "compact_at_tokens": chat_context.COMPACT_AT_TOKENS,
+            "tail_tokens": chat_context.TAIL_TOKENS,
+        }
+
+    async def _maybe_compact(self) -> None:
+        # Fold the oldest turns into a model-written summary once the live tail
+        # crosses the threshold.  The transcript itself is never rewritten; only
+        # what the next request sends changes.
+        if self._compacting:
+            return
+        provider = self.provider
+        if provider is None or getattr(provider, "name", "") == "mock":
+            return
+        rows = self._rows()
+        if not chat_context.needs_compaction(rows, self._summary):
+            return
+        fold = chat_context.foldable(rows, self._summary)
+        if not fold:
+            return
+        self._compacting = True
+        try:
+            request = chat_context.summarize_request(
+                chat_context.fold_payload(fold))
+            result = await complete(provider, request, role="assistant")
+            text = (getattr(result, "text", "") or "").strip()
+            if not text:
+                return
+            promoted = chat_context.promote(rows, self._summary, text)
+            if promoted is self._summary:
+                return
+            self._summary = promoted
+            self._save()
+            self.log.info(
+                "chat context compacted %d messages into %d chars",
+                promoted.folded, len(promoted.text))
+            try:
+                self.eventlog.append(
+                    "chat.compacted",
+                    {"folded": promoted.folded,
+                     "summary_chars": len(promoted.text),
+                     "up_to": promoted.up_to},
+                    source="sys")
+            except Exception:
+                self.log.debug("compaction event failed", exc_info=True)
+        except Exception:  # noqa: BLE001 - compaction is an optimisation
+            self.log.warning("chat context compaction failed", exc_info=True)
+        finally:
+            self._compacting = False
+
+    def _prompt_history(self, *, tail_tokens: int = chat_context.TAIL_TOKENS,
+                        per_message_chars: int = chat_context.PER_MESSAGE_CHARS,
+                        ) -> list[dict]:
+        # Summary plus the newest turns that fit the tail budget.  The previous
+        # window (newest 16 messages, 1800 chars each) silently dropped whatever
+        # a long session had already established, and told the model nothing.
+        return chat_context.prompt_messages(
+            self._rows(), self._summary, tail_tokens=tail_tokens,
+            per_message_chars=per_message_chars)
 
     def _chat_context(self, snap: dict) -> dict:
         """A compact, chat-sized view of the live system.
