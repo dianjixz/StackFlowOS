@@ -167,7 +167,7 @@ class OperatorCfg:
     #: Commands the assistant shell may start (basename match).
     shell_commands: list[str] = field(default_factory=lambda: [
         "git", "python3", "pytest", "ls", "cat", "grep", "find",
-        "wc", "head", "tail", "sed", "pwd",
+        "wc", "head", "tail", "sed", "pwd", "rm",
     ])
     #: Default command timeout when the tool call omits ``timeout_s``.
     shell_timeout_s: float = 120.0
