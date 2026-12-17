@@ -613,7 +613,14 @@ class WebAPI:
             project_id=query.get("project_id") or None,
             limit=_int_query(query, "limit", 200, 1, 500))
         # Lists must stay small: only the truncated preview plus its digest.
-        return _ok({"approvals": [a.to_public_dict() for a in items]})
+        # ``timeouts`` is the bounded operator queue of requests that expired
+        # without a decision (see ApprovalBroker.timeout_queue); the console
+        # consumes it alongside pending approvals so a silent 300s expiry is
+        # visible instead of disappearing.
+        return _ok({
+            "approvals": [a.to_public_dict() for a in items],
+            "timeouts": self.app.approvals.timeout_queue(20),
+        })
 
     async def approval_get(self, match, query, body):
         # Authenticated detail view: includes the bounded full preview (M7).

@@ -1,0 +1,23 @@
+# Daily StackFlowOS state backup timer.
+#
+# Runs stackflowos-backup.service once per day (03:30 local time) and catches
+# up on the next boot/login if the machine was off at the scheduled time.
+#
+# Install (per-user):
+#
+#   cp deploy/stackflowos-backup.service deploy/stackflowos-backup.timer \
+#      ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now stackflowos-backup.timer
+#   systemctl --user list-timers stackflowos-backup.timer
+
+[Unit]
+Description=Daily StackFlowOS state backup timer
+
+[Timer]
+OnCalendar=*-*-* 03:30:00
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

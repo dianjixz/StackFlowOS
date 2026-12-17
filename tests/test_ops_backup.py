@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import tarfile
 import tempfile
 import time
@@ -259,6 +260,93 @@ class BackupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status["last_backup"], str(archive))
         self.assertEqual(status["backups"], 1)
         self.assertGreater(status["bytes"], 0)
+
+    # -- coverage: agent context + pi sessions (and still no scratch dirs) --
+    def test_backup_includes_agent_context_and_pi_sessions(self):
+        state = _make_state(self.tmp)
+        (state / "agent-context.db").write_bytes(b"SQLite format 3\x00fake")
+        (state / "agent-context.db-wal").write_bytes(b"wal-bytes")
+        (state / "agent-context.db-shm").write_bytes(b"shm-bytes")
+        pi_dir = state / "pi" / "p-1"
+        pi_dir.mkdir(parents=True)
+        (pi_dir / "session.jsonl").write_text('{"type": "session"}\n', "utf-8")
+        (pi_dir / "active-session.json").write_text('{"session_id": "s-1"}',
+                                                    "utf-8")
+        (state / "backups").mkdir()
+        (state / "backups" / "older.tar.gz").write_bytes(b"older")
+
+        archive = backup.create_backup(state)
+        with tarfile.open(archive, "r:gz") as tar:
+            names = set(tar.getnames())
+            manifest = json.load(tar.extractfile("manifest.json"))
+        for name in ("agent-context.db", "agent-context.db-wal",
+                     "agent-context.db-shm", "pi/p-1/session.jsonl",
+                     "pi/p-1/active-session.json"):
+            self.assertIn(name, names)
+        for prefix in ("run/", "tmp/", "logs/", "backups/"):
+            self.assertFalse(any(name.startswith(prefix) for name in names),
+                             prefix)
+        self.assertIn("agent-context.db", manifest["includes"])
+        self.assertIn("pi", manifest["includes"])
+
+        target = self.tmp / "restored" / "state"
+        backup.restore(archive, target)
+        self.assertEqual((target / "agent-context.db").read_bytes(),
+                         b"SQLite format 3\x00fake")
+        self.assertEqual((target / "agent-context.db-wal").read_bytes(),
+                         b"wal-bytes")
+        self.assertEqual((target / "agent-context.db-shm").read_bytes(),
+                         b"shm-bytes")
+        self.assertTrue((target / "pi" / "p-1" / "session.jsonl").is_file())
+        self.assertTrue((target / "pi" / "p-1" /
+                         "active-session.json").is_file())
+
+    # -- tmp scratch cleanup ----------------------------------------------
+    def _scratch_tree(self) -> tuple[Path, Path, Path, Path, Path]:
+        tmp = self.tmp / "tmp"
+        tmp.mkdir()
+        old_dir = tmp / "old-dir"
+        old_dir.mkdir()
+        (old_dir / "payload").write_text("old", "utf-8")
+        old_file = tmp / "old-file.txt"
+        old_file.write_text("old", "utf-8")
+        fresh_dir = tmp / "fresh-dir"
+        fresh_dir.mkdir()
+        fresh_file = tmp / "fresh-file.txt"
+        fresh_file.write_text("fresh", "utf-8")
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("keep", "utf-8")
+        link = tmp / "old-link"
+        link.symlink_to(outside)
+        old = time.time() - 10 * 86_400
+        for path in (old_dir, old_file):
+            os.utime(path, (old, old))
+        os.utime(link, (old, old), follow_symlinks=False)
+        return tmp, old_dir, old_file, fresh_dir, link
+
+    def test_cleanup_scratch_prunes_old_entries_and_skips_symlinks(self):
+        tmp, old_dir, old_file, fresh_dir, link = self._scratch_tree()
+        removed = backup.cleanup_scratch(tmp, keep_days=7)
+        self.assertEqual(sorted(removed), ["old-dir", "old-file.txt"])
+        self.assertFalse(old_dir.exists())
+        self.assertFalse(old_file.exists())
+        self.assertTrue(fresh_dir.is_dir())
+        self.assertTrue((tmp / "fresh-file.txt").is_file())
+        # Symlinks are never followed or removed, so their target survives.
+        self.assertTrue(link.is_symlink())
+        self.assertTrue((self.tmp / "outside" / "keep.txt").is_file())
+
+    def test_cleanup_scratch_disabled_when_zero(self):
+        tmp, old_dir, old_file, fresh_dir, link = self._scratch_tree()
+        self.assertEqual(backup.cleanup_scratch(tmp, keep_days=0), [])
+        self.assertEqual(backup.cleanup_scratch(tmp, keep_days=-1), [])
+        self.assertTrue(old_dir.exists())
+        self.assertTrue(old_file.exists())
+        self.assertTrue(fresh_dir.exists())
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(
+            backup.cleanup_scratch(self.tmp / "missing", keep_days=7), [])
 
 
     # -- secret redaction (W3 item 3) -------------------------------------

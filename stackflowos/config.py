@@ -1,10 +1,12 @@
 """Configuration and filesystem layout.
 
 Precedence: built-in defaults < ``<state>/config.json`` < environment.
-The state directory defaults to ``<repo>/.stackflowos`` and holds every byte
-this system writes: config, event log, project workspaces, logs. Nothing is
-written outside the repository unless the operator explicitly points
-``SFO_STATE_DIR`` elsewhere.
+The state directory defaults to ``<repo>/.stackflowos`` and holds the runtime
+state: config, event log, project workspaces, logs, approvals, chat/agent
+context and pi session files.  A few gitignored diagnostics live beside the
+repository root by design instead (operator shell audit logs under
+``<repo>/logs/operator/``; tests/tools may write ``<repo>/.artifacts/``), and
+the operator can point ``SFO_STATE_DIR`` at another state directory.
 """
 
 from __future__ import annotations
@@ -240,6 +242,10 @@ class AgentsCfg:
     task_timeout_s: float = 1800.0
     #: Hard cap on tool calls inside one task (runaway-loop protection).
     max_tool_calls_per_task: int = 200
+    #: Finished/terminal roster rows older than this many days are pruned on
+    #: boot and in the aggregation loop (0 disables retention pruning; the
+    #: event log keeps the full history).
+    roster_retention_days: float = 7.0
     #: Spawn requests beyond ``max_workers`` wait in a priority queue instead
     #: of failing; this bounds that queue.
     queue_max: int = 64
@@ -407,12 +413,17 @@ class ObservabilityCfg:
     #: Prometheus exposition at ``/api/metrics`` (authenticated).
     metrics_enabled: bool = True
     #: Outbound notification sinks: ``{"type": "webhook", "url": ...,
-    #: "events": ["approval.created", ...], "headers": {...}}``.
+    #: "events": ["approval.requested", ...], "headers": {...}}``.
     webhooks: list[dict] = field(default_factory=list)
     #: Event types forwarded when a sink does not name its own list.
+    #: These are the event types the hub actually emits: approval.requested/
+    #: expired/timeout (ApprovalBroker), failure.detected (FailureManager),
+    #: agent.failed (supervisor/runner) and sys.booted/sys.shutdown.  Historic
+    #: ``approval.created`` and ``unit.failed`` entries have no emitter; old
+    #: configs may still name them harmlessly.
     notify_events: list[str] = field(default_factory=lambda: [
-        "approval.created", "approval.expired", "unit.failed",
-        "sys.booted", "sys.shutdown",
+        "approval.requested", "approval.expired", "approval.timeout",
+        "failure.detected", "agent.failed", "sys.booted", "sys.shutdown",
     ])
     notify_timeout_s: float = 5.0
     #: Rotation for the hub log file (the agent logs rotate already).
@@ -428,6 +439,9 @@ class StorageCfg:
     #: memory and counters to a single transactional database.
     backend: str = "json"
     sqlite_path: str = ""
+    #: Scratch entries under ``<state>/tmp`` older than this many days are
+    #: swept on boot; ``0`` disables the sweep.
+    tmp_keep_days: float = 7.0
     #: Event-log rotation/archival: roll the active JSONL file once it grows
     #: past this size and keep this many compressed archives.
     eventlog_rotate_bytes: int = 64 * 1024 * 1024
@@ -861,6 +875,8 @@ def _validate_section(name: str, section: Any) -> None:
             raise ConfigError("agents.task_timeout_s must be positive")
         if not (1 <= section.max_tool_calls_per_task <= 100000):
             raise ConfigError("agents.max_tool_calls_per_task out of range")
+        if section.roster_retention_days < 0:
+            raise ConfigError("agents.roster_retention_days must be >= 0")
         if not (1 <= section.queue_max <= 10000):
             raise ConfigError("agents.queue_max out of range")
         if section.config_reload_s < 0:
@@ -947,6 +963,8 @@ def _validate_section(name: str, section: Any) -> None:
             raise ConfigError("storage.backend must be json|sqlite")
         if section.sqlite_path and not isinstance(section.sqlite_path, str):
             raise ConfigError("storage.sqlite_path must be a string")
+        if section.tmp_keep_days < 0:
+            raise ConfigError("storage.tmp_keep_days must be >= 0")
         if not (1_000_000 <= section.eventlog_rotate_bytes <= 16 * 1024 ** 3):
             raise ConfigError("storage.eventlog_rotate_bytes out of range")
         if not (0 <= section.eventlog_rotate_keep <= 1000):

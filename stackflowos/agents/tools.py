@@ -1949,6 +1949,14 @@ class ToolExecutor:
                 value = _arg_int(args, key, 0, minimum=0)
                 if value > 0:
                     payload[key] = value
+        # With no cursor and no positive time bound, ``event.since(seq=0)``
+        # would return the *oldest* records (hiding recent history).  Ask the
+        # hub for the newest N instead; ``app._event_since`` interprets
+        # ``latest`` only when seq <= 0 and no filters are present.
+        has_bound = any(int(payload.get(key, 0) or 0) > 0
+                        for key in ("since_ts", "until_ts"))
+        if since <= 0 and not has_bound:
+            payload["latest"] = True
         return await call_ok(self.sys, "event.since", payload)
 
     async def _memory_get(self, args: dict, scope: dict) -> dict:

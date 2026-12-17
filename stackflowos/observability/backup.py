@@ -7,6 +7,8 @@ Layout of a backup (``sfo-backup-YYYYmmdd-HHMMSS-<rand>.tar.gz``)::
     state/...                # projects, counters, rules, approvals, memory...
     projects/<id>/workspace/ # agent artifacts
     events/...               # append-only event log + rotations
+    agent-context.db(-wal|-shm) # per-agent conversation history (when present)
+    pi/...                   # pi agent session files + active markers (when present)
 
 ``config.json`` may contain credentials, so by default it is stored with
 secret-looking fields masked as ``***`` (``include_secrets=True`` writes it
@@ -20,6 +22,9 @@ Deliberately **excluded** (documented in docs/team/ops.md):
 * ``tmp/``   -- scratch files;
 * ``logs/``  -- can be huge and are not authoritative (the event log is);
 * ``backups/`` -- otherwise every backup would contain all previous backups.
+
+``tmp/`` is instead swept on hub boot by :func:`cleanup_scratch` using
+``storage.tmp_keep_days`` so scratch files cannot accumulate forever.
 
 Symlinks and special files are skipped (never followed), so a backup cannot
 escape the state directory.  Restore validates the manifest, refuses archives
@@ -58,7 +63,9 @@ from . import (BACKUP_FORMAT, BACKUP_VERSION, app_version, backup_keep_of,
 _ARCHIVE_PREFIX = "sfo-backup-"
 _ARCHIVE_SUFFIX = ".tar.gz"
 _ROTATED_RE = re.compile(r"^events-(\d+)(?:-[^.]*)?\.jsonl$")
-_INCLUDE_ENTRIES = ("config.json", "state", "projects", "events")
+_INCLUDE_ENTRIES = ("config.json", "state", "projects", "events",
+                    "agent-context.db", "agent-context.db-wal",
+                    "agent-context.db-shm", "pi")
 _CONFIG_NAME = "config.json"
 _EXCLUDED = ("run", "tmp", "logs", "backups")
 _MANIFEST = "manifest.json"
@@ -164,6 +171,60 @@ def _prune_backups(dest: Path, keep: int) -> list[Path]:
             removed.append(path)
         except OSError:
             _LOG.warning("could not prune old backup %s", path)
+    return removed
+
+
+# -- scratch cleanup -----------------------------------------------------
+def cleanup_scratch(tmp_dir: str | Path, keep_days: float = 7.0, *,
+                    now: float | None = None) -> list[str]:
+    """Remove top-level ``tmp/`` entries older than *keep_days* (best effort).
+
+    ``tmp/`` is excluded from backups and holds scratch files from shells,
+    uploads and tests; without retention it grows without bound.  Only direct
+    children of *tmp_dir* are considered, symlinks are skipped (never followed
+    or removed), and every error is swallowed so cleanup can never block hub
+    startup.  ``keep_days <= 0`` disables the sweep.  Returns the removed
+    entry names.
+    """
+    try:
+        retention = float(keep_days)
+    except (TypeError, ValueError):
+        return []
+    if retention <= 0:
+        return []
+    root = Path(tmp_dir)
+    try:
+        if root.is_symlink() or not root.is_dir():
+            return []
+        entries = sorted(root.iterdir(), key=lambda item: item.name)
+    except OSError:
+        return []
+    current = time.time() if now is None else float(now)
+    cutoff = current - retention * 86_400.0
+    removed: list[str] = []
+    for entry in entries:
+        try:
+            info = entry.lstat()
+        except OSError:
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            continue
+        if info.st_mtime >= cutoff:
+            continue
+        try:
+            if stat.S_ISDIR(info.st_mode):
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                entry.unlink()
+        except OSError:
+            continue
+        try:
+            entry.lstat()
+        except OSError:
+            removed.append(entry.name)
+    if removed:
+        _LOG.info("pruned %d stale tmp entr%s under %s",
+                  len(removed), "y" if len(removed) == 1 else "ies", root)
     return removed
 
 
@@ -953,5 +1014,5 @@ def build(app: Any) -> BackupExtension:
     return BackupExtension(app)
 
 
-__all__ = ["BackupConflict", "BackupError", "BackupExtension", "backup_status", "build", "create_backup",
-           "export_events", "list_backups", "restore"]
+__all__ = ["BackupConflict", "BackupError", "BackupExtension", "backup_status", "build", "cleanup_scratch",
+           "create_backup", "export_events", "list_backups", "restore"]

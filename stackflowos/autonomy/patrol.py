@@ -40,7 +40,8 @@ _PENDING_CRITICAL_MS = 10 * 60 * 1000
 #: Unit states that mean "this unit is not healthy" (any non-worker unit).
 _UNIT_PROBLEM_STATES = frozenset({"failed", "unreachable"})
 #: Event types that count as a runtime failure for ``events.failure_burst``.
-_FAILURE_EVENT_TYPES = frozenset({"unit.failed", "agent.failed", "tool.error"})
+_FAILURE_EVENT_TYPES = frozenset({
+    "failure.detected", "unit.failed", "agent.failed", "tool.error"})
 #: Same (capability, principal-role) denials needed before patrol speaks up.
 _DENIAL_THRESHOLD = 3
 #: Defaults matching ``config.AutonomyCfg`` / ``config.AgentsCfg``.

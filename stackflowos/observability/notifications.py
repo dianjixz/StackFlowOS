@@ -3,13 +3,13 @@
 The operator configures sinks under ``observability.webhooks``::
 
     {"type": "webhook", "url": "https://hooks.example/sfo",
-     "events": ["approval.created", "unit.failed"],
+     "events": ["approval.requested", "failure.detected"],
      "headers": {"Authorization": "Bearer ..."}, "timeout_s": 3,
      "rate_limit_per_s": 5, "burst": 5, "retries": 1}
 
 A sink without ``events`` receives ``observability.notify_events``.  Event
 types support dotted prefixes exactly like ``EventLog.query`` (``"approval"``
-matches ``approval.created`` but not ``approvalbook``).
+matches ``approval.requested`` but not ``approvalbook``).
 
 Delivery must never slow the event log or the HTTP loop:
 

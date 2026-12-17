@@ -27,8 +27,8 @@ from .config import Config, redact_secrets
 from .errors import (BadRequest, Conflict, Denied, NotFound, SfoError,
                      Unauthorized, Unavailable, ValidationError)
 from .extensions import (extension_health, extension_units, load_extensions,
-                         maybe_await, notify_config, start_extensions,
-                         stop_extensions)
+                         maybe_await, notify_config, notify_project_closed,
+                         start_extensions, stop_extensions)
 from .kernel import Context
 from .l2 import EventLog, FailureManager, FailurePolicy, LeaseManager, Scheduler, UnitInfo, UnitRegistry
 from .memory import MemoryStore
@@ -179,6 +179,9 @@ class App:
 
         self.ctx = Context(name="root")
         await self._acquire_hub_lock()
+        # Scratch files under tmp/ are excluded from backups and bounded by
+        # storage.tmp_keep_days; sweep stale entries once we own the state dir.
+        self._cleanup_tmp_dir()
         # Optional transactional backend: when configured, the event log,
         # memory and id counters share one SQLite database (WAL).  JSON stays
         # the default and keeps the historical JSONL/rotation path.
@@ -280,7 +283,8 @@ class App:
             logger=get_logger("agents"),
         )
         self.supervisor.load()
-        self.supervisor.prune_finished()
+        self.supervisor.prune_finished(
+            keep_days=self._roster_retention_days())
         # No worker from the previous hub process survived the lock handover:
         # rows still claiming spawning/idle/working/waiting are stale and must
         # not occupy capacity, look like active leads, or strand their tasks.
@@ -379,6 +383,45 @@ class App:
             return {}
         return result if isinstance(result, dict) else {}
 
+    def _roster_retention_days(self) -> float:
+        """Terminal roster retention window in days (``0`` disables pruning)."""
+        agents_cfg = getattr(self.config, "agents", None)
+        raw = getattr(agents_cfg, "roster_retention_days", 7.0)
+        try:
+            return max(0.0, float(raw))
+        except (TypeError, ValueError):
+            return 7.0
+
+    def _cleanup_tmp_dir(self) -> list[str]:
+        """Sweep stale top-level entries under ``paths.tmp_dir`` on boot.
+
+        ``tmp/`` is excluded from backups and used for scratch files; removing
+        entries older than ``storage.tmp_keep_days`` keeps it bounded.  The
+        helper skips symlinks and swallows errors, so cleanup can never block
+        startup.
+        """
+        storage_cfg = getattr(self.config, "storage", None)
+        raw = getattr(storage_cfg, "tmp_keep_days", 7.0)
+        try:
+            keep_days = max(0.0, float(raw))
+        except (TypeError, ValueError):
+            keep_days = 7.0
+        if keep_days <= 0:
+            return []
+        try:
+            from .observability.backup import cleanup_scratch
+
+            removed = cleanup_scratch(self.paths.tmp_dir, keep_days=keep_days)
+        except Exception:  # pragma: no cover - cleanup is best effort
+            self.log.warning("tmp directory cleanup failed", exc_info=True)
+            return []
+        if removed:
+            self.log.info("pruned %d stale tmp entr%s under %s: %s",
+                          len(removed),
+                          "y" if len(removed) == 1 else "ies",
+                          self.paths.tmp_dir, ", ".join(removed[:10]))
+        return removed
+
     @staticmethod
     def aggregation_signature(project: Any, tasks: list[Any]) -> tuple:
         """What makes a new summary necessary: task identity/status changes."""
@@ -401,7 +444,8 @@ class App:
                 if self._stopped:
                     return
                 try:
-                    self.supervisor.prune_finished()
+                    self.supervisor.prune_finished(
+                        keep_days=self._roster_retention_days())
                     for project in self.projects.list():
                         if project.status not in ("active", "review", "degraded"):
                             continue
@@ -1193,7 +1237,11 @@ class App:
         kind = str(data.get("kind") or "").strip()
         if not kind or not all(ch.isalnum() or ch in "-_" for ch in kind):
             raise BadRequest("unit kind must be alphanumeric")
-        work_id = self.allocator.new_work_id(kind)
+        # Skip ids still referenced by the persisted roster: the allocator's
+        # in-memory counter restarts at zero each hub boot, and reusing a
+        # historical ``coder.1`` would make ``unit.register`` dedupe onto a
+        # dead roster row instead of creating a fresh agent.
+        work_id = self.supervisor.fresh_work_id(kind)
         addresses = self.allocator.allocate(work_id)
         # Only operator/in-process callers reach this handler (worker units are
         # denied by PRIVILEGED_ACTIONS); the worker receives the token through
@@ -1905,10 +1953,20 @@ class App:
         # ``seq`` keeps the incremental SSE-style contract; the optional
         # filters turn the same call into a replay query (by agent/source/time/
         # type).  Older clients that only send ``seq`` are unchanged.
+        # ``latest`` (set by the event.query tool when there is no usable
+        # cursor or time bound) returns the newest N records instead of the
+        # oldest N from ``since(0)``.
         filters = any(data.get(key) not in (None, "")
                       for key in ("source", "agent_id", "since_ts", "until_ts",
                                   "types"))
         limit = int(data.get("limit") or 500)
+        raw_latest = data.get("latest")
+        latest = (raw_latest is True
+                  or str(raw_latest).strip().lower() in ("1", "true", "yes"))
+        try:
+            seq = int(data.get("seq") or 0)
+        except (TypeError, ValueError):
+            raise BadRequest("seq must be an integer") from None
         if filters:
             types = data.get("types")
             if isinstance(types, str):
@@ -1922,9 +1980,13 @@ class App:
                 until_ts=data.get("until_ts"),
                 limit=limit,
             )
+        elif latest and seq <= 0:
+            # Newest N matching records, returned oldest-first by EventLog.
+            records = self.eventlog.query(
+                project_id=data.get("project_id"), limit=limit)
         else:
             records = self.eventlog.since(
-                int(data.get("seq") or 0),
+                seq,
                 limit=limit,
                 project_id=data.get("project_id"),
             )
@@ -2160,6 +2222,8 @@ class App:
         project = self.projects.get(project_id)
         killed = await self.supervisor.kill_project(project.id, reason="project_archived")
         stopped = await self._wait_agents_stopped(project.id, timeout=5.0)
+        await notify_project_closed(self.extensions, project.id,
+                                    "project_archived")
         canceled = self._cancel_project_approvals(project.id, "project archived")
         leases = self._release_project_leases(project.id)
         project = self.projects.archive(project.id)
@@ -2197,6 +2261,10 @@ class App:
         task_count = len(self.projects.task_list(project_id=project_id))
         killed = await self.supervisor.kill_project(project_id, reason="project_deleted")
         stopped = await self._wait_agents_stopped(project_id, timeout=8.0)
+        # Stop project-scoped extension resources (pi RPC) before the record
+        # and workspace disappear.
+        await notify_project_closed(self.extensions, project_id,
+                                    "project_deleted")
         canceled = self._cancel_project_approvals(project_id, "project deleted")
         leases = self._release_project_leases(project_id)
         record = self.projects.delete(project_id)
@@ -2388,6 +2456,8 @@ class App:
                 self.projects.task_update(task.id, {"status": "done"})
         self.projects.update(project_id, {"status": "done"})
         await self.supervisor.kill_project(project_id, reason="project_done")
+        await notify_project_closed(self.extensions, project_id,
+                                    "project_completed")
         self.eventlog.append("project.completed", {"project_id": project_id, "by": by},
                              source="operator", project_id=project_id)
         return self.project_card(project_id)

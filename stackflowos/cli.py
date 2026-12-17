@@ -6,8 +6,10 @@
     stackflowos doctor   environment / configuration checks
     stackflowos status   print a running hub's state as text
 
-Everything is local-first: the hub binds 127.0.0.1 by default and writes only
-under ``<repo>/.stackflowos``.
+Everything is local-first: the hub binds 127.0.0.1 by default and keeps its
+runtime state under ``<repo>/.stackflowos``; a few gitignored diagnostics
+(operator shell audit logs in ``<repo>/logs/operator/``, test/tool scratch in
+``<repo>/.artifacts/``) live beside it by design.
 """
 
 from __future__ import annotations
@@ -760,7 +762,15 @@ def _project_scaffold_cmd(args) -> int:
     if loaded is None:
         return 1
     project, _tasks = loaded
+    external = bool(project.get("external")) or str(
+        project.get("workspace_mode") or "") in ("attached-rw", "attached-ro")
     result = project_onboarding.ensure_scaffold(project, write=True)
+    if external and result.get("created"):
+        # An attached directory is an existing repository: writing skeleton
+        # files into it is opt-in and must be obvious to the operator.
+        print("[warn] 该项目是接入的已有目录（external）；scaffold 已向该目录写入骨架"
+              "文件，请确认不会污染已有仓库（先 git status / 配置 .gitignore）。",
+              file=sys.stderr)
     if getattr(args, "json", False):
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:

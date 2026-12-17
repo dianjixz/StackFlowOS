@@ -118,6 +118,49 @@ class HealthReportTests(unittest.TestCase):
         self.assertEqual(layout["status"], "warn")
         self.assertTrue(report["ready"], report["not_ready_reasons"])
 
+    def test_attached_rw_missing_layout_warns_and_p3_is_ready(self) -> None:
+        # p-3 is an attached-rw checkout: it has no brief.md/artifacts/tmp (we
+        # must not pollute the repo) and carries historical blocked agents
+        # whose tasks already finished.  None of that may keep it not_ready.
+        done = dict(_task(title="旧任务"), id="t-9", status="done")
+        seed = dict(_task(title="入职自检：复述目标"), id="t-10", status="todo")
+        attached = Project(
+            id="p-3", name="Repo", goal="keep iterating", status="review",
+            workspace=str(self.ws), workspace_mode=WorkspaceMode.ATTACHED_RW,
+            external=True)
+        historical_blocked = [
+            {"id": f"agent-coder-{index}", "status": "blocked",
+             "task_id": "t-9", "error": "old timeout",
+             "error_code": "TASK_TIMEOUT"}
+            for index in range(1, 17)
+        ]
+        report = build_report(
+            attached, [done, seed], memory=memory_seed(attached),
+            policy=FakePolicy(), agents=historical_blocked,
+            eventlog=FakeEventLog())
+        checks = {check["id"]: check for check in report["checks"]}
+        layout = checks["workspace.layout"]
+        self.assertEqual(layout["status"], "warn")
+        self.assertIn("接入已有目录不强制骨架", layout["fix"])
+        self.assertIn("勿污染仓库", layout["fix"])
+        self.assertNotIn("sfo project scaffold", layout["fix"])
+        active = checks["agents.active"]
+        self.assertEqual(active["status"], "ok")
+        self.assertNotIn("blocked", active["message"])
+        self.assertTrue(report["ready"], report["not_ready_reasons"])
+        self.assertEqual(report["status"], "ready")
+
+    def test_blocked_agent_on_open_task_still_warns(self) -> None:
+        ensure_scaffold(self.project)
+        agents = [{"id": "agent-coder-1", "status": "blocked",
+                   "task_id": "t-1", "error": "approval expired",
+                   "error_code": "APPROVAL_EXPIRED"}]
+        report = self._report(agents=agents)
+        check = next(item for item in report["checks"]
+                     if item["id"] == "agents.active")
+        self.assertEqual(check["status"], "warn")
+        self.assertIn("approval expired", check["message"])
+
     def test_read_that_needs_approval_is_not_ready(self) -> None:
         ensure_scaffold(self.project)
         report = self._report(policy=FakePolicy({"fs.read": "ask"}))

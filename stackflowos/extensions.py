@@ -31,6 +31,10 @@ The returned object may implement any of these optional methods/attributes:
     Probe summary included in the hub ``/api/health`` payload.
 ``async on_config(config)``
     Called after a successful live config patch.
+``async on_project_closed(project_id, reason)``
+    Called when a project is archived, deleted or completed, so project-scoped
+    resources (e.g. a pi RPC process) can be stopped before its workspace is
+    removed.
 
 Failures are isolated: one broken subsystem is logged and skipped, never
 preventing the hub from booting.  That is deliberate -- the alternative is a
@@ -157,6 +161,21 @@ async def notify_config(extensions: Iterable[Any], config: Any) -> None:
                              getattr(extension, "name", "?"))
 
 
+async def notify_project_closed(extensions: Iterable[Any], project_id: str,
+                                reason: str) -> None:
+    """Notify extensions that *project_id* was archived/deleted/completed."""
+    for extension in extensions:
+        hook = getattr(extension, "on_project_closed", None)
+        if hook is None:
+            continue
+        try:
+            await maybe_await(hook(str(project_id), str(reason)))
+        except Exception:
+            logger.exception("extension %s failed to close project %s (%s)",
+                             getattr(extension, "name", "?"), project_id,
+                             reason)
+
+
 def extension_units(extensions: Iterable[Any]) -> list[dict]:
     units: list[dict] = []
     for extension in extensions:
@@ -237,5 +256,6 @@ def extension_health(extensions: Iterable[Any]) -> dict:
 __all__ = [
     "EXTENSION_MODULES", "extension_capabilities", "extension_health",
     "extension_routes", "extension_units", "load_extensions", "maybe_await",
-    "notify_config", "start_extensions", "stop_extensions",
+    "notify_config", "notify_project_closed", "start_extensions",
+    "stop_extensions",
 ]

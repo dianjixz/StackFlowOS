@@ -155,7 +155,9 @@ OPERATOR_TOOLS: dict[str, OperatorTool] = {
         {"project_id": "string", "key": "string", "value": "object"}),
     "event.query": OperatorTool(
         "event.query", "data.read", "查询事件流",
-        {"since": "integer?", "limit": "integer?", "project_id": "string?"}),
+        {"since": "integer?", "limit": "integer?", "project_id": "string?",
+         "since_ts": "integer?", "until_ts": "integer?",
+         "types": "string?", "source": "string?", "agent_id": "string?"}),
     "llm.test": OperatorTool(
         "llm.test", "llm.chat", "测试当前模型连接", {}),
     "autonomy.status": OperatorTool(
@@ -1094,10 +1096,57 @@ class OperatorTools:
             str(args.get("rule_id") or args.get("id") or ""), patch).to_dict()
 
     async def _event_query(self, args: dict) -> dict:
-        records = self.app.eventlog.since(
-            int(args.get("since") or 0),
-            limit=int(args.get("limit") or 100),
-            project_id=args.get("project_id") or None)
+        """Query the event stream with the same cursor contract as the agent tool.
+
+        With no cursor (``since`` omitted/<=0) and no explicit filter, return
+        the *newest* N records instead of the oldest N (``since(0)`` used to
+        hide recent history); ``since>0`` keeps incremental semantics and any
+        explicit filter (types/source/agent/time bound) selects the newest
+        matching records.  Zero/negative timestamps mean "no bound" because
+        models routinely fill optional integers with 0.
+        """
+        try:
+            since = int(args.get("since") or 0)
+            limit = int(args.get("limit") or 100)
+        except (TypeError, ValueError):
+            raise BadRequest("since and limit must be integers") from None
+        project_id = args.get("project_id") or None
+
+        def _positive_ts(value: Any) -> int | None:
+            if value in (None, ""):
+                return None
+            try:
+                number = int(value)
+            except (TypeError, ValueError):
+                raise BadRequest("since_ts/until_ts must be integers") from None
+            return number if number > 0 else None
+
+        since_ts = _positive_ts(args.get("since_ts"))
+        until_ts = _positive_ts(args.get("until_ts"))
+        raw_types = args.get("types")
+        if isinstance(raw_types, str):
+            types = [item.strip() for item in raw_types.split(",")
+                     if item.strip()]
+        elif isinstance(raw_types, list):
+            types = [str(item).strip() for item in raw_types
+                     if str(item).strip()]
+        else:
+            types = None
+        source = str(args.get("source") or "").strip() or None
+        agent_id = str(args.get("agent_id") or "").strip() or None
+
+        if types or source or agent_id or since_ts is not None \
+                or until_ts is not None:
+            records = self.app.eventlog.query(
+                project_id=project_id, types=types, source=source,
+                agent_id=agent_id, since_ts=since_ts, until_ts=until_ts,
+                limit=limit)
+        elif since > 0:
+            records = self.app.eventlog.since(
+                since, limit=limit, project_id=project_id)
+        else:
+            records = self.app.eventlog.query(
+                project_id=project_id, limit=limit)
         return {"events": [r.to_dict() for r in records]}
 
     async def _llm_test(self, args: dict) -> dict:

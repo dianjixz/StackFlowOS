@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -57,6 +59,56 @@ class AggregationTests(unittest.IsolatedAsyncioTestCase):
 
     def test_aggregator_cannot_write_workspace_files(self):
         self.assertNotIn("fs.write", ROLES["aggregator"].tools)
+
+    async def _start_with_roster(self, agents: list[Agent], *,
+                                 retention: float | None = None) -> App:
+        tmp_dir = tempfile.TemporaryDirectory(
+            dir=str(REPO / ".stackflowos" / "tmp"))
+        self.addCleanup(tmp_dir.cleanup)
+        root = Path(tmp_dir.name)
+        cfg = Config.load(root=root, state_dir=root / "state")
+        if retention is not None:
+            cfg.agents.roster_retention_days = retention
+        state_file = cfg.paths.state_dir / "state" / "agents.json"
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        state_file.write_text(json.dumps({
+            "agents": [agent.to_dict() for agent in agents],
+            "counters": {}, "queue": {},
+        }), "utf-8")
+        app = App(cfg)
+        await app.start()
+        self.addAsyncCleanup(app.stop)
+        return app
+
+    async def test_start_prunes_old_terminal_agents_only(self):
+        now = int(time.time() * 1000)
+        day = 86_400_000
+        old_done = Agent(id="agent-coder-1", role="coder", project_id="p-1",
+                         status="done", last_seen=now - 8 * day)
+        recent_done = Agent(id="agent-coder-2", role="coder", project_id="p-1",
+                            status="done", last_seen=now - day)
+        old_working = Agent(id="agent-coder-3", role="coder", project_id="p-1",
+                            status="working", unit_id="coder.9",
+                            last_seen=now - 30 * day)
+        app = await self._start_with_roster(
+            [old_done, recent_done, old_working])
+        remaining = {agent.id: agent for agent in app.supervisor.list()}
+        # Old terminal history is pruned on boot; recent history and
+        # non-terminal rows survive (the latter is reconciled to dead).
+        self.assertNotIn(old_done.id, remaining)
+        self.assertIn(recent_done.id, remaining)
+        self.assertIn(old_working.id, remaining)
+        self.assertEqual(remaining[old_working.id].status, "dead")
+        self.assertEqual(app._roster_retention_days(), 7.0)
+
+    async def test_start_roster_retention_zero_disables_pruning(self):
+        now = int(time.time() * 1000)
+        old_done = Agent(id="agent-coder-1", role="coder", project_id="p-1",
+                         status="done", last_seen=now - 30 * 86_400_000)
+        app = await self._start_with_roster([old_done], retention=0)
+        self.assertIn(old_done.id,
+                      {agent.id for agent in app.supervisor.list()})
+        self.assertEqual(app._roster_retention_days(), 0.0)
 
 
 if __name__ == "__main__":

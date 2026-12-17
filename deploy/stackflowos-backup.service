@@ -1,0 +1,47 @@
+# StackFlowOS state backup -- systemd *user* oneshot unit.
+#
+# Companion to stackflowos-backup.timer (daily, Persistent=true).  Runs the
+# same command an operator would run by hand:
+#
+#   /usr/bin/python3 -m stackflowos backup
+#
+# The backup archive is written under <state>/backups/ by default and keeps
+# the newest observability.backup_keep archives.  Secrets in config.json are
+# masked as ``***`` unless --include-secrets is passed explicitly.
+#
+# Install (per-user, no root required):
+#
+#   cp deploy/stackflowos-backup.service deploy/stackflowos-backup.timer \
+#      ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now stackflowos-backup.timer
+#   systemctl --user list-timers stackflowos-backup.timer
+#   # manual run:
+#   systemctl --user start stackflowos-backup.service
+#   journalctl --user -u stackflowos-backup.service
+#
+# WorkingDirectory points at the repository so ``-m stackflowos`` resolves the
+# same package and state root (<repo>/.stackflowos) as stackflowos-hub.service.
+# Adjust it (and web.env) if StackFlowOS lives elsewhere.
+
+[Unit]
+Description=StackFlowOS state backup
+Documentation=file:///home/nihao/work/workspace/StackFlowOS/deploy/README.md
+# The backup reads the state directory only, so it does not require the hub
+# to be running (offline backups are valid and avoid stopping the hub).
+After=stackflowos-hub.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/nihao/work/workspace/StackFlowOS
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Optional overrides (SFO_STATE_DIR, ...); keep the file 0600 if used.
+EnvironmentFile=-/home/nihao/.config/stackflowos/web.env
+ExecStart=/usr/bin/python3 -m stackflowos backup
+SyslogIdentifier=stackflowos-backup
+# A backup is I/O heavy and non-urgent: keep it out of the interactive path.
+Nice=10
+IOSchedulingClass=idle
+StandardOutput=journal
+StandardError=journal

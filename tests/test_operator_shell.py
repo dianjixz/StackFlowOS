@@ -12,6 +12,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
+import shlex
 import tempfile
 import time
 import unittest
@@ -19,7 +21,7 @@ from pathlib import Path
 
 from stackflowos.app import App
 from stackflowos.config import Config, default_root
-from stackflowos.session.shell import clamp_timeout, shell_env
+from stackflowos.session.shell import clamp_timeout, run_shell, shell_env
 
 REPO = default_root()
 
@@ -323,6 +325,76 @@ class OperatorRemoveTests(unittest.IsolatedAsyncioTestCase):
             "command": "rm -rf /", "cwd": str(self.tmp)})
         self.assertFalse(result["ok"])
         self.assertIn("hard-denied", result["error"])
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+class OperatorShellCancelTests(unittest.IsolatedAsyncioTestCase):
+    """Cancelling a shell turn (the stop button) must kill its process group."""
+
+    async def asyncSetUp(self):
+        self._tmp = tempfile.TemporaryDirectory(
+            dir=str(REPO / ".stackflowos" / "tmp"))
+        self.tmp = Path(self._tmp.name)
+
+    async def asyncTearDown(self):
+        self._tmp.cleanup()
+
+    async def test_cancel_kills_shell_and_descendant(self):
+        pids_file = self.tmp / "pids.txt"
+        command = (f"sleep 30 & echo $$ $! > {shlex.quote(str(pids_file))}; "
+                   "wait")
+        task = asyncio.create_task(
+            run_shell(command, cwd=self.tmp, timeout_s=60))
+        pids: list[int] = []
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not pids:
+                if pids_file.exists():
+                    text = pids_file.read_text().strip()
+                    if text:
+                        pids = [int(part) for part in text.split()]
+                        break
+                await asyncio.sleep(0.02)
+            self.assertEqual(len(pids), 2,
+                             "shell and its sleep child must record their pids")
+
+            started = time.monotonic()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            # Cancellation propagates promptly instead of waiting out the
+            # command's remaining timeout (or a 2s exit grace).
+            self.assertLess(time.monotonic() - started, 2.0)
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and any(
+                    _pid_alive(pid) for pid in pids):
+                await asyncio.sleep(0.05)
+            for pid in pids:
+                self.assertFalse(_pid_alive(pid),
+                                 f"process {pid} survived cancellation")
+        finally:
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except BaseException:
+                    pass
+            for pid in pids:
+                if _pid_alive(pid):
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
 
 
 if __name__ == "__main__":

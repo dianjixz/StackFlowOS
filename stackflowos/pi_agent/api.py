@@ -88,6 +88,19 @@ class PiExtension:
         if not self.runtime.enabled:
             await self.runtime.stop_all()
 
+    async def on_project_closed(self, project_id: str,
+                                reason: str = "") -> None:
+        """Stop this project's pi RPC process when the project closes.
+
+        The hub calls this before archiving, deleting or completing a project
+        so the child does not keep running in a workspace that is being
+        removed (deleted projects purge their workspace right after).
+        """
+        result = await self.runtime.stop(str(project_id))
+        if isinstance(result, dict) and result.get("stopped"):
+            self.log.info("stopped pi process for %s (%s)",
+                          project_id, reason or "project_closed")
+
     # -- event projection -------------------------------------------------
     def _on_record(self, project_id: str, record: dict) -> None:
         eventlog = getattr(self.app, "eventlog", None)

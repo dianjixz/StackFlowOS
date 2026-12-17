@@ -87,6 +87,40 @@ class ProjectOnboardingAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["health"]["ready"],
                         result["health"]["not_ready_reasons"])
 
+    async def test_attached_rw_without_scaffold_is_ready(self) -> None:
+        external = self.root / "existing-rw"
+        external.mkdir()
+        (external / "README.md").write_text("# existing\n", "utf-8")
+        card = await self.app.attach_project(
+            "Existing RW", str(external), goal="keep existing tree",
+            allow_writes=True)
+        project_id = card["id"]
+        self.assertEqual(card["workspace_mode"], "attached-rw")
+        # Historical blocked rows from finished tasks must not keep p-3-style
+        # attached projects in permanent warning/not_ready.
+        task = self.app.projects.add_task(project_id, "旧任务", role="coder")
+        self.app.projects.task_update(task.id, {"status": "doing"})
+        self.app.projects.task_update(task.id, {"status": "review"})
+        self.app.projects.task_update(task.id, {"status": "done"})
+        for index in range(3):
+            self.app.supervisor.register(
+                role="coder", project_id=project_id, unit_id=f"coder.{index}",
+                task_id=task.id, status="blocked")
+        self.app.projects.update(project_id, {"status": "review"})
+
+        report = self.app.project_health(project_id)
+        checks = {check["id"]: check for check in report["checks"]}
+        self.assertEqual(checks["workspace.layout"]["status"], "warn")
+        self.assertIn("接入已有目录不强制骨架", checks["workspace.layout"]["fix"])
+        self.assertIn("勿污染仓库", checks["workspace.layout"]["fix"])
+        self.assertNotIn("sfo project scaffold",
+                         checks["workspace.layout"]["fix"])
+        self.assertEqual(checks["agents.active"]["status"], "ok")
+        self.assertTrue(report["ready"], report["not_ready_reasons"])
+        # Attaching never writes scaffolding into the existing directory.
+        self.assertFalse((external / "brief.md").exists())
+        self.assertFalse((external / "tasks").exists())
+
     async def test_healthcheck_and_onboard_api_routes(self) -> None:
         card = await self.app.create_project("API", "ship", spawn_lead=False)
         project_id = card["id"]

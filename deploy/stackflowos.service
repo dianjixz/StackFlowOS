@@ -1,61 +1,64 @@
 # StackFlowOS hub -- systemd *user* unit.
 #
+# This file mirrors the unit running on the reference host (installed as
+# ~/.config/systemd/user/stackflowos-hub.service).  Keep the two in sync when
+# changing paths, flags or restart policy.
+#
 # Install (per-user, no root required):
 #
 #   mkdir -p ~/.config/systemd/user ~/.config/stackflowos
-#   cp deploy/stackflowos.service ~/.config/systemd/user/
-#   # optional persistent login token / secrets (mode 0600):
-#   install -m 0600 /dev/null ~/.config/stackflowos/hub.env
+#   cp deploy/stackflowos.service ~/.config/systemd/user/stackflowos-hub.service
+#   # Non-TTY deployment: a stable login token for the web console (0600 file).
+#   # systemd has no TTY, so without this the browser login URL can never be
+#   # recovered after a restart.
+#   install -m 0600 /dev/null ~/.config/stackflowos/web.env
 #   #   SFO_WEB_TOKEN=<random launch token>       # browser login
-#   #   SFO_STATE_DIR=/absolute/path/to/state     # override state dir
 #   systemctl --user daemon-reload
-#   systemctl --user enable --now stackflowos.service
-#   journalctl --user -u stackflowos.service -f
+#   systemctl --user enable --now stackflowos-hub.service
+#   journalctl --user -u stackflowos-hub.service -f
 #
-# If StackFlowOS is installed in a virtualenv, point ExecStart at
-# /path/to/venv/bin/stackflowos instead of %h/.local/bin/stackflowos.
+# Prerequisites on the reference host:
+#   ~/.local/bin/stackflowos-prestart.sh  -- frees :17800 from a stale hub pid
+#   /usr/bin/curl                         -- anonymous /healthz liveness probe
+#   /usr/bin/python3 with the repository's dependencies (pynng, ...)
 #
-# The hub writes ONLY under the state directory (SFO_STATE_DIR); StateDirectory
-# makes systemd create/manage it (~/.local/state/stackflowos for user units).
+# Runtime state lives under the state directory (<repo>/.stackflowos by
+# default, configurable via SFO_STATE_DIR).  A few gitignored diagnostics are
+# written beside the repository root by design: operator shell audit logs in
+# <repo>/logs/operator/ (and tests/tools may write <repo>/.artifacts/);
+# neither is part of the state tree or its backups.  Backups are handled by
+# stackflowos-backup.timer.
 # Browser authentication: SFO_WEB_TOKEN pins the login token for headless
 # deployments; without it a fresh single-use token is printed on a TTY and
 # `stackflowos status --token <token>` mints another. Never commit the token.
 
 [Unit]
-Description=StackFlowOS hub (agent-native OS control plane)
-Documentation=file://%h/stackflowos/deploy/README.md
-After=network-online.target
-Wants=network-online.target
+Description=StackFlowOS Hub (HTTP + SSE + pynng IPC)
+StartLimitIntervalSec=300
+StartLimitBurst=10
 
 [Service]
 Type=simple
-Environment=SFO_STATE_DIR=%S/stackflowos
-# Persistent secrets/token override; keep the file 0600. The '-' makes it
-# optional so a fresh install boots without it.
-EnvironmentFile=-%h/.config/stackflowos/hub.env
-# Loopback-only by default; see deploy/README.md before exposing the console.
-# Add --host 0.0.0.0 (and web.allow_remote) only behind TLS / an SSH tunnel.
-ExecStart=%h/.local/bin/stackflowos hub --host 127.0.0.1
-WorkingDirectory=%h
-Restart=on-failure
+WorkingDirectory=/home/nihao/work/workspace/StackFlowOS
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+# Non-TTY deployment: a stable login token for the web console (0600 file).
+# H1 made the console authenticated; systemd has no TTY, so without this the
+# browser login URL can never be recovered after a restart.
+EnvironmentFile=-/home/nihao/.config/stackflowos/web.env
+ExecStartPre=%h/.local/bin/stackflowos-prestart.sh 17800
+ExecStart=/usr/bin/python3 -m stackflowos hub --port 17800
+# Probe the anonymous liveness endpoint: /api/health needs the per-process
+# token, and a 401 here makes systemd fail the start (Restart=always loop).
+ExecStartPost=/usr/bin/curl -fsS -o /dev/null --connect-timeout 2 -m 3 --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:17800/healthz
+Restart=always
 RestartSec=3
-TimeoutStopSec=20
-KillMode=mixed
+TimeoutStartSec=60
+TimeoutStopSec=15
+KillMode=control-group
 StandardOutput=journal
 StandardError=journal
-
-# Hardening: the hub is a single user-space process and does not need to
-# modify the system. Agent shells run as this same user by design; the
-# security model is cooperative (docs/architecture.md §6), not a kernel jail.
-NoNewPrivileges=true
-PrivateTmp=true
-ProtectSystem=strict
-ProtectControlGroups=true
-ProtectKernelModules=true
-ProtectKernelTunables=true
-RestrictSUIDSGID=true
-LockPersonality=true
-MemoryDenyWriteExecute=false
+SyslogIdentifier=stackflowos-hub
 
 [Install]
 WantedBy=default.target

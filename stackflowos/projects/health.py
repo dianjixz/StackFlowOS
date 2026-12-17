@@ -228,14 +228,30 @@ def build_report(project: Any, tasks: list[Any], *, memory: Any = None,
     # 3. fixed layout / brief ----------------------------------------------
     scaffold = onboarding.ensure_scaffold(project, write=False)
     missing = list(scaffold.get("missing") or [])
+    attached = external or mode in ("attached-rw", "attached-ro")
     if missing:
-        severity = _WARN if not onboarding.writable_mode(project) else _FAIL
+        if attached:
+            # An attached workspace is an existing directory: its layout is
+            # the operator's choice.  A missing scaffold is worth flagging as
+            # a warning, but must not block agents from working in it (p-3
+            # was permanently not_ready because attached-rw missing brief.md
+            # was treated as FAIL).
+            severity = _WARN
+            fix = ("接入已有目录不强制骨架，勿污染仓库；"
+                   "按需手工补齐 brief.md / tasks / artifacts / logs / tmp。"
+                   if onboarding.writable_mode(project) else
+                   "只读接入不会写入骨架；由操作员手工创建或改为可写接入。")
+        elif onboarding.writable_mode(project):
+            severity = _FAIL
+            fix = ("运行 `sfo project scaffold %s` 补齐"
+                   "（只写 workspace，不碰状态）。" % project_id)
+        else:
+            severity = _WARN
+            fix = "只读接入不会写入骨架；由操作员手工创建或改为可写接入。"
         _check(
             checks, "workspace.layout", "目录骨架", severity,
             "缺少：" + ", ".join(missing),
-            fix=("运行 `sfo project scaffold %s` 补齐（只写 workspace，不碰状态）。"
-                 % project_id) if onboarding.writable_mode(project) else
-                "只读接入不会写入骨架；由操作员手工创建或改为可写接入。",
+            fix=fix,
             detail={"missing": missing,
                     "created": list(scaffold.get("created") or []),
                     "brief": scaffold.get("brief")})
@@ -425,9 +441,24 @@ def build_report(project: Any, tasks: list[Any], *, memory: Any = None,
             by_status[status] = by_status.get(status, 0) + 1
         active = sum(by_status.get(status, 0)
                      for status in _ACTIVE_AGENT_STATUSES)
-        blocked_agents = [
-            item for item in agents
-            if _text(_field(item, "status", "")) == "blocked"]
+        # Only blocked agents that still pin an open task are actionable.  A
+        # historical blocked row whose task already finished (p-3 had 16 of
+        # them from earlier runs) is history, not a blocker, and must not
+        # keep the project in permanent warning.
+        open_task_ids = {
+            _text(_field(task, "id", ""))
+            for task in tasks or []
+            if _text(_field(task, "id", ""))
+            and _text(_field(task, "status", "")) in _OPEN_TASK_STATUSES
+        }
+        blocked_agents = []
+        for item in agents:
+            if _text(_field(item, "status", "")) != "blocked":
+                continue
+            task_id = _text(_field(item, "task_id", ""))
+            if task_id and task_id not in open_task_ids:
+                continue
+            blocked_agents.append(item)
         if blocked_agents:
             reasons = "; ".join(
                 f"{_text(_field(item, 'id', '?'))}: "

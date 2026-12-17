@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from stackflowos.agents import supervisor as supervisor_module
+from stackflowos.agents.models import Agent
 from stackflowos.agents.supervisor import AgentSupervisor
 from stackflowos.config import AgentsCfg
 from stackflowos.errors import BadRequest, Conflict, NotFound, Unavailable
@@ -488,6 +489,120 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(done.status, "done")
         self.assertIsNone(done.error)
         self.assertIsNone(done.error_code)
+
+    # -- reaping finished workers ----------------------------------------
+    async def test_reap_exited_cleans_procs_pids_and_log_handle(self) -> None:
+        coder = await self.sup.spawn("coder", "p-1")
+        tester = await self.sup.spawn("tester", "p-1")
+        self.assertEqual({agent.unit_id for agent in (coder, tester)},
+                         {"coder.0", "tester.0"})
+        coder_proc = self.procs[0]
+        coder_handle = self.sup._log_handles["coder.0"]
+        tester_handle = self.sup._log_handles["tester.0"]
+        # A worker that finished normally exits on its own: the Popen object is
+        # still tracked, so its pid slot and log fd used to leak forever.
+        coder_proc.returncode = 0
+
+        self.assertEqual(self.sup.reap_exited(), ["coder.0"])
+        self.assertNotIn("coder.0", self.sup._procs)
+        self.assertNotIn("coder.0", self.sup._pids)
+        self.assertNotIn("coder.0", self.sup._log_handles)
+        self.assertTrue(coder_handle.closed)
+        # The live worker's process/handle and both roster rows are untouched.
+        self.assertIn("tester.0", self.sup._procs)
+        self.assertIn("tester.0", self.sup._pids)
+        self.assertFalse(tester_handle.closed)
+        self.assertEqual(len(self.sup.list()), 2)
+        self.assertEqual(self.sup.reap_exited(), [])
+
+    async def test_monitor_reaps_exited_even_with_timeouts_disabled(self) -> None:
+        sup = self._make(config=AgentsCfg(task_timeout_s=0))
+        with mock.patch.object(supervisor_module, "_MONITOR_IDLE_INTERVAL_S",
+                               0.02):
+            await sup.spawn("coder", "p-1")
+            self.assertIsNotNone(sup._monitor_task,
+                                 "monitor must run even with timeouts disabled")
+            handle = sup._log_handles["coder.0"]
+            self.procs[0].returncode = 0
+            deadline = time.monotonic() + 2.0
+            while "coder.0" in sup._procs and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+        self.assertNotIn("coder.0", sup._procs)
+        self.assertNotIn("coder.0", sup._pids)
+        self.assertNotIn("coder.0", sup._log_handles)
+        self.assertTrue(handle.closed)
+        await sup.close()
+
+    # -- fresh work ids / roster retention --------------------------------
+    def test_fresh_work_id_skips_historical_roster(self) -> None:
+        # Make the allocator hand out ``coder.1`` next, and pretend a dead
+        # historical row already owns that unit id.
+        self.allocator.ids.append("coder.0")
+        self.sup.register(role="coder", project_id="p-1",
+                          unit_id="coder.1", status="done")
+        self.assertEqual(self.sup.fresh_work_id("coder"), "coder.2")
+        self.assertEqual(self.allocator.ids[-1], "coder.2")
+
+    def test_prune_finished_keep_days_removes_only_old_terminal_agents(
+            self) -> None:
+        now = int(time.time() * 1000)
+        day = 86_400_000
+        old_done = Agent(id="agent-coder-1", role="coder", project_id="p-1",
+                         status="done", last_seen=now - 8 * day)
+        recent_done = Agent(id="agent-coder-2", role="coder", project_id="p-1",
+                            status="done", last_seen=now - 1 * day)
+        old_working = Agent(id="agent-coder-3", role="coder", project_id="p-1",
+                            status="working", last_seen=now - 30 * day)
+        recent_blocked = Agent(id="agent-coder-4", role="coder",
+                               project_id="p-1", status="blocked",
+                               last_seen=now - 2 * day)
+        aggregator = Agent(id="agent-aggregator-1", role="aggregator",
+                           project_id="p-1", status="done",
+                           last_seen=now)
+        for agent in (old_done, recent_done, old_working, recent_blocked,
+                      aggregator):
+            self.sup._agents[agent.id] = agent
+
+        self.assertEqual(self.sup.prune_finished(keep_days=7), 1)
+        self.assertNotIn(old_done.id, self.sup._agents)
+        for kept in (recent_done, old_working, recent_blocked, aggregator):
+            self.assertIn(kept.id, self.sup._agents)
+
+        # None / 0 keep the historical aggregator-only cleanup: old terminal
+        # rows stay until retention is explicitly positive.
+        old_done_2 = Agent(id="agent-coder-5", role="coder", project_id="p-1",
+                           status="done", last_seen=now - 20 * day)
+        self.sup._agents[old_done_2.id] = old_done_2
+        self.assertEqual(self.sup.prune_finished(), 0)
+        self.assertIn(old_done_2.id, self.sup._agents)
+        self.assertEqual(self.sup.prune_finished(keep_days=0), 0)
+        self.assertIn(old_done_2.id, self.sup._agents)
+        self.assertEqual(self.sup.prune_finished(keep_days=7), 1)
+        self.assertNotIn(old_done_2.id, self.sup._agents)
+
+    def test_prune_finished_retires_unit_ids_across_restart(self) -> None:
+        now = int(time.time() * 1000)
+        day = 86_400_000
+        self.sup.register(role="coder", project_id="p-1",
+                          unit_id="coder.31", status="done")
+        self.sup._agents["agent-coder-1"].last_seen = now - 10 * day
+        self.assertEqual(self.sup.prune_finished(keep_days=7), 1)
+        self.assertIn("coder.31", self.sup.retired_unit_ids)
+        self.assertNotIn("agent-coder-1", self.sup._agents)
+
+        # The allocator's next candidate is coder.31; the retired id must be
+        # skipped even though its roster row is gone.
+        self.allocator.ids = [f"coder.{index}" for index in range(31)]
+        self.assertEqual(self.sup.fresh_work_id("coder"), "coder.32")
+
+        # Restart: a fresh supervisor loads the snapshot and a fresh allocator
+        # restarts its counter at zero, yet must still avoid coder.31.
+        reloaded = self._make()
+        reloaded.allocator = FakeAllocator()
+        reloaded.allocator.ids = [f"coder.{index}" for index in range(31)]
+        reloaded.load()
+        self.assertIn("coder.31", reloaded.retired_unit_ids)
+        self.assertEqual(reloaded.fresh_work_id("coder"), "coder.32")
 
 
 

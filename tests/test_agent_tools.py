@@ -459,6 +459,8 @@ class NumericArgumentTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("since_ts", payload)
         self.assertNotIn("until_ts", payload)
         self.assertEqual(payload["project_id"], "p-1")
+        # No cursor and no positive bound: ask for the newest N, not the oldest.
+        self.assertTrue(payload.get("latest"))
 
         # Real positive bounds still pass through.
         result = await self.executor.run("event.query", {
@@ -467,6 +469,30 @@ class NumericArgumentTests(unittest.IsolatedAsyncioTestCase):
         payload = self.sys.actions("event.since")[-1]
         self.assertEqual(payload["since_ts"], 1000)
         self.assertEqual(payload["until_ts"], 2000)
+        self.assertNotIn("latest", payload)
+
+    async def test_event_query_latest_only_without_cursor_or_bound(self) -> None:
+        # Incremental cursor keeps the old contract (no latest flag).
+        result = await self.executor.run("event.query", {
+            "project_id": "p-1", "since": 3, "limit": 5})
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(self.sys.actions("event.since")[-1],
+                         {"seq": 3, "limit": 5, "project_id": "p-1"})
+
+        # Filters still request latest when there is no cursor/time bound; the
+        # hub's filters branch honours the type/source/agent filters either way.
+        result = await self.executor.run("event.query", {
+            "project_id": "p-1", "types": "approval", "limit": 10})
+        self.assertTrue(result.ok, result.error)
+        payload = self.sys.actions("event.since")[-1]
+        self.assertTrue(payload.get("latest"))
+        self.assertEqual(payload["types"], "approval")
+
+        # A positive until_ts alone counts as a usable time boundary.
+        result = await self.executor.run("event.query", {
+            "project_id": "p-1", "until_ts": 2000, "limit": 10})
+        self.assertTrue(result.ok, result.error)
+        self.assertNotIn("latest", self.sys.actions("event.since")[-1])
 
 
 if __name__ == "__main__":  # pragma: no cover

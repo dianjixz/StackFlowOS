@@ -21,7 +21,7 @@ from unittest.mock import AsyncMock, patch
 from stackflowos.app import App
 from stackflowos.cli import seed_demo
 from stackflowos.config import Config, default_root
-from stackflowos.errors import Denied, Unauthorized, Unavailable
+from stackflowos.errors import Denied, NotFound, Unauthorized, Unavailable
 from stackflowos.security import Principal
 from stackflowos.web.server import WebServer
 
@@ -278,6 +278,9 @@ class IntegrationTestCase(unittest.IsolatedAsyncioTestCase):
         """Rows left 'working' by a crashed hub cannot pin slots or tasks."""
         state = Path(self.tmp) / "state"
         state.mkdir(parents=True, exist_ok=True)
+        now = int(time.time() * 1000)
+        recent_created = now - 60_000
+        recent_seen = now - 1_000
         workspace = Path(self.tmp) / "projects" / "p-1" / "workspace"
         workspace.mkdir(parents=True, exist_ok=True)
         (state / "projects.json").write_text(json.dumps({
@@ -302,21 +305,36 @@ class IntegrationTestCase(unittest.IsolatedAsyncioTestCase):
         }), encoding="utf-8")
         (state / "agents.json").write_text(json.dumps({
             "agents": [
+                # Old terminal history: the boot retention sweep must prune it
+                # (and retire its unit id) while leaving recent history below.
+                {"id": "agent-coder-0", "role": "coder", "project_id": "p-1",
+                 "task_id": None, "unit_id": "coder.0", "status": "done",
+                 "model": "mock", "display_name": "Coder · 工人 0",
+                 "created_at": 1, "last_seen": 2, "stats": {},
+                 "summary": "old finished", "error": None, "error_code": None},
                 {"id": "agent-coder-1", "role": "coder", "project_id": "p-1",
                  "task_id": "t-1", "unit_id": "coder.1", "status": "working",
                  "model": "mock", "display_name": "Coder · 工人 1",
-                 "created_at": 1, "last_seen": 2, "stats": {},
+                 "created_at": recent_created, "last_seen": recent_seen,
+                 "stats": {},
                  "summary": "", "error": None, "error_code": None},
                 {"id": "agent-coder-2", "role": "coder", "project_id": "p-1",
                  "task_id": "t-2", "unit_id": "coder.2", "status": "done",
                  "model": "mock", "display_name": "Coder · 工人 2",
-                 "created_at": 1, "last_seen": 2, "stats": {},
+                 "created_at": recent_created, "last_seen": recent_seen,
+                 "stats": {},
                  "summary": "ok", "error": None, "error_code": None},
             ],
             "counters": {"coder": 2},
         }), encoding="utf-8")
 
         self.app = await _boot_app(self.tmp, transport="ipc")
+
+        # Old terminal row was pruned by retention and its unit id retired, so
+        # a later hub restart cannot hand out ``coder.0`` again.
+        with self.assertRaises(NotFound):
+            self.app.supervisor.get("agent-coder-0")
+        self.assertIn("coder.0", self.app.supervisor.retired_unit_ids)
 
         stale = self.app.supervisor.get("agent-coder-1")
         self.assertEqual(stale.status, "dead")
@@ -343,12 +361,16 @@ class IntegrationTestCase(unittest.IsolatedAsyncioTestCase):
         """POST /api/agents re-pulls lead without reviving the dead old row."""
         state = Path(self.tmp) / "state"
         state.mkdir(parents=True, exist_ok=True)
+        now = int(time.time() * 1000)
         (state / "agents.json").write_text(json.dumps({
             "agents": [{
                 "id": "agent-lead-1", "role": "lead", "project_id": "p-9",
                 "task_id": None, "unit_id": "lead.1", "status": "dead",
                 "model": "mock", "display_name": "Lead · 工人 1",
-                "created_at": 1, "last_seen": 2, "stats": {},
+                # Recent history: kept by retention so ``lead.1`` stays taken
+                # and the respawned lead must move on to ``lead.2``.
+                "created_at": now - 60_000, "last_seen": now - 1_000,
+                "stats": {},
                 "summary": "old lead crashed", "error": "old lead crashed",
                 "error_code": None,
             }],

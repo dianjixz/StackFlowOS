@@ -664,6 +664,56 @@ class PiAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(process)
         self.assertTrue(await _wait_for(lambda: not process.busy))
 
+    # -- project lifecycle stops the pi RPC process ----------------------
+    async def _start_pi_process(self) -> None:
+        status, payload = await self._prompt()
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(await _wait_for(lambda: self._events("pi.settled")),
+                        "pi prompt never settled")
+        self.assertTrue(
+            await _wait_for(lambda: self.project.id in self.runtime._procs),
+            "pi process did not start")
+        self.assertEqual(self.runtime.process_count(), 1)
+
+    async def test_archive_project_stops_pi_process(self) -> None:
+        await self._start_pi_process()
+        result = await self.app.archive_project(self.project.id)
+        self.assertEqual(result["project"]["status"], "archived")
+        self.assertNotIn(self.project.id, self.runtime._procs)
+        self.assertEqual(self.runtime.process_count(), 0)
+
+    async def test_delete_project_stops_pi_process_before_purge(self) -> None:
+        await self._start_pi_process()
+        result = await self.app.delete_project(self.project.id,
+                                              confirm=self.project.name)
+        self.assertEqual(result["deleted"], self.project.id)
+        self.assertNotIn(self.project.id, self.runtime._procs)
+        self.assertEqual(self.runtime.process_count(), 0)
+
+    async def test_complete_project_stops_pi_process(self) -> None:
+        await self._start_pi_process()
+        card = await self.app.complete_project(self.project.id)
+        self.assertEqual(card["status"], "done")
+        self.assertNotIn(self.project.id, self.runtime._procs)
+        self.assertEqual(self.runtime.process_count(), 0)
+
+    async def test_on_project_closed_calls_runtime_stop(self) -> None:
+        calls: list[str] = []
+
+        class FakeRuntime:
+            enabled = False
+
+            async def stop(self, project_id: str) -> dict:
+                calls.append(project_id)
+                return {"project_id": project_id, "stopped": True}
+
+            async def stop_all(self) -> None:
+                return None
+
+        self.extension.runtime = FakeRuntime()
+        await self.extension.on_project_closed("p-9", "project_deleted")
+        self.assertEqual(calls, ["p-9"])
+
 
 if __name__ == "__main__":
     unittest.main()

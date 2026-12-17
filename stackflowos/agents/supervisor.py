@@ -44,6 +44,9 @@ QUEUED_AGENT_STATUS = "queued"
 _TERM_GRACE_S = 3.0
 _KILL_GRACE_S = 2.0
 _EXIT_POLL_S = 0.05
+#: Watchdog cadence when ``task_timeout_s`` is disabled: the monitor still
+#: reaps exited children and closes their log fds.
+_MONITOR_IDLE_INTERVAL_S = 5.0
 
 
 def _group_id(pid: int) -> int | None:
@@ -200,6 +203,10 @@ class AgentSupervisor:
         self._pids: dict[str, int] = {}
         self._log_handles: dict[str, Any] = {}
         self._addresses: dict[str, Any] = {}
+        #: Unit ids whose roster row was pruned.  Persisted so a pruned
+        #: historical id (e.g. ``coder.31``) is never handed out again after
+        #: a hub restart, when the allocator's in-memory counter starts over.
+        self.retired_unit_ids: set[str] = set()
 
         self.state_path = self.state_dir / "state" / "agents.json"
         self.logs_dir = self.state_dir / "logs" / "agents"
@@ -287,6 +294,7 @@ class AgentSupervisor:
         # unit whose roster row was pruned).
         taken.update(str(work_id) for work_id in self._addresses)
         taken.update(str(work_id) for work_id in self._procs)
+        taken.update(self.retired_unit_ids)
         for _ in range(len(taken) + 64):
             work_id = str(self.allocator.new_work_id(kind))
             if work_id not in taken:
@@ -294,6 +302,16 @@ class AgentSupervisor:
         raise Conflict(
             f"no fresh unit id available for role {kind!r}",
             detail={"taken": sorted(taken)})
+
+    def fresh_work_id(self, kind: str) -> str:
+        """Public wrapper around :meth:`_fresh_work_id` for unit allocation.
+
+        ``unit.allocate`` (app) and the supervisor both hand out unit ids, so
+        both must skip historical roster/counter ids instead of only relying
+        on the in-memory allocator counter (which restarts at zero with every
+        hub process).
+        """
+        return self._fresh_work_id(kind)
 
     async def spawn(self, role: str, project_id: str | None = None, *,
                     task_id: str | None = None, reason: str = "",
@@ -550,7 +568,6 @@ class AgentSupervisor:
             "priority": int(priority),
         })
         self.save()
-        self._ensure_monitor()
         return agent
 
     def cancel_queued(self, queue_id: str, *,
@@ -659,6 +676,10 @@ class AgentSupervisor:
             raise Unavailable(
                 f"worker {work_id} did not come online within "
                 f"{self.spawn_timeout_s:g}s")
+        # A spawned or restarted worker always needs the watchdog: it reaps
+        # exited children and closes their log fds even when timeout
+        # enforcement is disabled.
+        self._ensure_monitor()
 
     def note_online(self, work_id: str) -> None:
         """Record that ``work_id`` registered, even if it exits immediately.
@@ -873,9 +894,36 @@ class AgentSupervisor:
         return {"pushed": len(pushed), "failed": len(failed),
                 "agents": pushed, "errors": failed, "config": payload}
 
+    def reap_exited(self) -> list[str]:
+        """Reap worker processes that exited on their own and drop their fds.
+
+        A worker that finishes normally writes ``agent.finish`` and exits, but
+        the supervisor keeps the ``Popen`` object, its pid slot and its log
+        handle until something terminates it.  Without periodic polling that
+        leaves a zombie for the life of the hub and leaks the log fd (observed
+        in production: a finished ``aggregator.4`` stayed a zombie for over an
+        hour with its fd open).  ``_terminate`` pops the process before waiting,
+        so an in-flight terminate/restart is never disturbed; the monitor loop
+        calls this every cycle.
+        """
+        reaped: list[str] = []
+        for work_id, proc in list(self._procs.items()):
+            if not _process_exited(proc):
+                continue
+            self._procs.pop(work_id, None)
+            self._pids.pop(work_id, None)
+            self._close_log(work_id)
+            reaped.append(work_id)
+        return reaped
+
     def _ensure_monitor(self) -> None:
-        """Start the timeout watchdog once (idempotent, loop-safe)."""
-        if self._closing or self.task_timeout_s <= 0:
+        """Start the watchdog once (idempotent, loop-safe).
+
+        It runs even when ``task_timeout_s <= 0``: exited workers must still be
+        reaped (and their log handles closed); timeout enforcement is simply a
+        no-op in that mode.
+        """
+        if self._closing:
             return
         try:
             loop = asyncio.get_running_loop()
@@ -893,14 +941,22 @@ class AgentSupervisor:
     async def _monitor_loop(self) -> None:
         while not self._closing:
             timeout = float(self.task_timeout_s)
-            interval = 5.0 if timeout <= 0 else max(
-                0.25, min(5.0, timeout / 4.0))
+            interval = (_MONITOR_IDLE_INTERVAL_S if timeout <= 0 else max(
+                0.25, min(5.0, timeout / 4.0)))
             try:
                 await asyncio.sleep(interval)
             except asyncio.CancelledError:  # pragma: no cover - shutdown
                 return
             if self._closing:
                 return
+            try:
+                self.reap_exited()
+            except asyncio.CancelledError:  # pragma: no cover - shutdown
+                return
+            except Exception:  # pragma: no cover - watchdog must survive
+                self.log.exception("exited-process reaper failed")
+            if timeout <= 0:
+                continue
             try:
                 await self.reap_stalled()
             except asyncio.CancelledError:  # pragma: no cover - shutdown
@@ -1184,11 +1240,19 @@ class AgentSupervisor:
             agents = [agent for agent in agents if agent.status == status]
         return agents
 
-    def prune_finished(self, *, keep_aggregators: int = 5) -> int:
-        """Drop old finished aggregator records; events keep the full history.
+    def prune_finished(self, *, keep_aggregators: int = 5,
+                       keep_days: float | None = None) -> int:
+        """Drop old finished aggregator/terminal roster rows.
 
         Aggregators are periodic, so without this the roster (and the project
-        card avatars) grows without bound even when the project is idle.
+        card avatars) grows without bound even when the project is idle.  When
+        *keep_days* is a positive number, terminal agents whose ``last_seen``
+        is older than that many days are removed too, while non-terminal and
+        recently-seen rows are always kept.  ``None`` (or ``<= 0``) preserves
+        the historical aggregator-only cleanup; the event log keeps the full
+        history either way.  Removed rows' ``unit_id`` values are remembered
+        in :attr:`retired_unit_ids` (persisted in ``agents.json``) so future
+        allocations cannot recycle them.
         """
         finished = [agent for agent in self._agents.values()
                     if agent.role == "aggregator" and agent.is_terminal]
@@ -1199,10 +1263,27 @@ class AgentSupervisor:
         for agents in by_project.values():
             agents.sort(key=lambda item: item.last_seen, reverse=True)
             remove.update(agent.id for agent in agents[int(keep_aggregators):])
+        cutoff_ms: int | None = None
+        if keep_days is not None:
+            try:
+                retention = float(keep_days)
+            except (TypeError, ValueError):
+                retention = 0.0
+            if retention > 0:
+                cutoff_ms = now_ms() - int(retention * 86_400_000)
+        if cutoff_ms is not None:
+            for agent in self._agents.values():
+                if not agent.is_terminal:
+                    continue
+                seen = int(agent.last_seen or agent.created_at or 0)
+                if seen < cutoff_ms:
+                    remove.add(agent.id)
         if not remove:
             return 0
         for agent_id in remove:
-            self._agents.pop(agent_id, None)
+            removed = self._agents.pop(agent_id, None)
+            if removed is not None and removed.unit_id:
+                self.retired_unit_ids.add(str(removed.unit_id))
         self.save()
         return len(remove)
 
@@ -1243,6 +1324,7 @@ class AgentSupervisor:
             "agents": [agent.to_dict() for agent in self._agents.values()],
             "counters": dict(self._counters),
             "queue": self.queue.to_payload(),
+            "retired_unit_ids": sorted(self.retired_unit_ids),
             "limits": {
                 "max_workers": self.max_workers,
                 "queue_max": self.queue.max_size,
@@ -1283,6 +1365,13 @@ class AgentSupervisor:
                     self._counters[str(role)] = int(value)
                 except (TypeError, ValueError):
                     continue
+        # Older snapshots have no retired ids; merge so a prune followed by a
+        # reload never forgets an already-retired unit id.
+        retired = payload.get("retired_unit_ids")
+        if isinstance(retired, list):
+            for item in retired:
+                if isinstance(item, str) and item:
+                    self.retired_unit_ids.add(item)
         self._agents = agents
         self.queue.load(payload.get("queue"))
         # A queued roster entry without a queue row would never start: drop it

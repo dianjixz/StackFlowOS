@@ -231,6 +231,43 @@ class OperatorTests(unittest.IsolatedAsyncioTestCase):
             "memory.get", {"project_id": card["id"], "key": "k"})
         self.assertEqual(recalled["data"]["value"], {"v": 1})
 
+    async def test_event_query_defaults_to_latest_and_supports_filters(self):
+        records = [
+            self.app.eventlog.append("op.event", {"i": index}, source="op",
+                                     project_id="p-1")
+            for index in range(30)
+        ]
+        # No cursor and no filters: newest N (oldest-first), not oldest N.
+        # Zero timestamps are "no bound", not "before 1970".  (Run before any
+        # other operator call so no operator.action audit row can take a slot.)
+        latest = await self.app.operator_tool(
+            "event.query", {"project_id": "p-1", "limit": 5,
+                            "since_ts": 0, "until_ts": 0})
+        self.assertTrue(latest["ok"], latest)
+        events = latest["data"]["events"]
+        self.assertEqual([row["data"]["i"] for row in events],
+                         [25, 26, 27, 28, 29])
+        self.assertEqual([row["seq"] for row in events],
+                         sorted(row["seq"] for row in events))
+
+        # since>0 keeps incremental semantics.
+        incremental = await self.app.operator_tool(
+            "event.query", {"project_id": "p-1", "since": records[24].seq,
+                            "limit": 5})
+        self.assertTrue(incremental["ok"], incremental)
+        self.assertEqual(
+            [row["data"]["i"] for row in incremental["data"]["events"]],
+            [25, 26, 27, 28, 29])
+
+        # Explicit filters select the newest matching rows.
+        filtered = await self.app.operator_tool(
+            "event.query", {"project_id": "p-1", "types": "op.event",
+                            "source": "op", "limit": 3})
+        self.assertTrue(filtered["ok"], filtered)
+        self.assertEqual(
+            [row["data"]["i"] for row in filtered["data"]["events"]],
+            [27, 28, 29])
+
     async def test_unknown_tool_is_reported_not_fatal(self):
         result = await self.app.operator_tool("project.explode", {})
         self.assertFalse(result["ok"])

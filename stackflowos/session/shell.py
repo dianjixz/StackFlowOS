@@ -167,14 +167,26 @@ async def run_shell(command: str, *, cwd: str | Path,
         except asyncio.TimeoutError:
             timed_out = True
             _kill_group(proc)
+        except asyncio.CancelledError:
+            # A chat turn was stopped/cancelled: kill the whole session before
+            # propagating.  The old finally-only path waited for the child to
+            # exit on its own, so a ``sleep``/subprocess survived as an orphan
+            # long after the stop button was pressed.
+            _kill_group(proc)
+            raise
     finally:
         for task in pumps:
             if not task.done():
                 task.cancel()
+        if pumps:
+            # Let the cancelled pumps finish reading/raise so no pending-task
+            # warnings or half-closed pipes leak out of a cancelled turn.
+            await asyncio.gather(*pumps, return_exceptions=True)
         if proc.returncode is None:
             try:
                 await asyncio.wait_for(proc.wait(), timeout=EXIT_GRACE_S)
-            except asyncio.TimeoutError:  # pragma: no cover - unkillable child
+            except (asyncio.TimeoutError,
+                    asyncio.CancelledError):  # pragma: no cover - hard stop
                 pass
     duration_ms = int((time.monotonic() - started) * 1000)
     return {
