@@ -136,6 +136,15 @@ export interface PermissionAgent {
   recent_events: PermissionEvent[];
 }
 
+/** Minimal rule row needed for project-level coverage summaries. */
+export interface PermissionRuleLite {
+  id: string;
+  effect: string;
+  capability: string;
+  principal: string;
+  scope: Record<string, unknown>;
+}
+
 export interface PermissionsView {
   schema: string;
   generated_at: number;
@@ -145,7 +154,7 @@ export interface PermissionsView {
   security: Record<string, unknown>;
   capabilities: unknown[];
   unregistered_capabilities: Array<{ capability: string; tools: string[]; roles: string[] }>;
-  rules: unknown[];
+  rules: PermissionRuleLite[];
   pending_approvals: PermissionApproval[];
   pending_count: number;
   project: PermissionProject | null;
@@ -326,6 +335,20 @@ function normalizeEvent(value: unknown): PermissionEvent | null {
   };
 }
 
+function normalizeRuleLite(value: unknown): PermissionRuleLite | null {
+  const row = asRecord(value);
+  if (!row) return null;
+  const id = asString(row.id);
+  if (!id) return null;
+  return {
+    id,
+    effect: asString(row.effect, 'allow'),
+    capability: asString(row.capability),
+    principal: asString(row.principal, '*'),
+    scope: asRecord(row.scope) || {},
+  };
+}
+
 function normalizeProject(value: unknown): PermissionProject | null {
   const row = asRecord(value);
   if (!row) return null;
@@ -363,11 +386,17 @@ function normalizeProject(value: unknown): PermissionProject | null {
     workspace_writable: asBool(row.workspace_writable),
     blocked_tools: asStringList(row.blocked_tools),
     ...(counts ? {
-      rule_counts: {
-        allow: asNumber(counts.allow),
-        deny: asNumber(counts.deny),
-        total: asNumber(counts.total),
-      },
+      rule_counts: (() => {
+        const allow = asNumber(counts.allow);
+        const deny = asNumber(counts.deny);
+        return {
+          allow,
+          deny,
+          total: counts.total === undefined || counts.total === null
+            ? allow + deny
+            : asNumber(counts.total),
+        };
+      })(),
     } : {}),
     pending_count: asNumber(row.pending_count),
     agents,
@@ -439,7 +468,9 @@ export function normalizePermissions(value: unknown): PermissionsView | null {
         }];
       })
       : [],
-    rules: Array.isArray(row.rules) ? row.rules : [],
+    rules: Array.isArray(row.rules)
+      ? row.rules.map(normalizeRuleLite).filter((item): item is PermissionRuleLite => item !== null)
+      : [],
     pending_approvals: asApprovalList(row.pending_approvals),
     pending_count: asNumber(row.pending_count),
     project: normalizeProject(row.project),
@@ -533,6 +564,37 @@ export function workspaceModeLabel(
   if (mode === 'attached-ro') return t('agents.perms.project.attached_ro');
   if (mode === 'attached-rw') return t('agents.perms.project.attached_rw');
   return t('agents.perms.project.managed');
+}
+
+export interface ProjectRuleCounts {
+  total: number;
+  allow: number;
+  deny: number;
+}
+
+/**
+ * Project-level active rule counts for the sidebar card / spawn dialog.
+ *
+ * Prefers `project.rule_counts` (all project-relevant rules, including rules
+ * for other principals); falls back to `rules[]` (query-scoped) when the
+ * backend omitted the summary.  `null` means "no project context" — callers
+ * stay quiet instead of claiming zero rules.
+ */
+export function projectRuleCounts(view: PermissionsView | null): ProjectRuleCounts | null {
+  if (!view || !view.project) return null;
+  const counts = view.project.rule_counts;
+  if (counts && (counts.total !== undefined || counts.allow !== undefined || counts.deny !== undefined)) {
+    const allow = Number(counts.allow) || 0;
+    const deny = Number(counts.deny) || 0;
+    const total = counts.total === undefined || counts.total === null
+      ? allow + deny
+      : Number(counts.total) || 0;
+    return { total, allow, deny };
+  }
+  const rules = Array.isArray(view.rules) ? view.rules : [];
+  const allow = rules.filter((rule) => rule.effect === 'allow').length;
+  const deny = rules.filter((rule) => rule.effect === 'deny').length;
+  return { total: rules.length, allow, deny };
 }
 
 /** Split a role's tools for the sidebar badges, preserving backend order. */

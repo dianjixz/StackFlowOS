@@ -84,6 +84,14 @@ function permissionOutcomeKey(outcome: string): string {
   return 'prj.perms.defaults.ask';
 }
 
+/** Default outcome for a capability row: explicitly "default", not final. */
+function capabilityDefaultKey(outcome: string): string {
+  if (outcome === 'allow') return 'prj.perms.capabilities.default_allow';
+  if (outcome === 'deny') return 'prj.perms.capabilities.default_deny';
+  if (outcome === 'blocked') return 'prj.perms.capabilities.default_blocked';
+  return 'prj.perms.capabilities.default_ask';
+}
+
 function rulePrincipalText(rule: PermissionRuleRow): string {
   return rule.principal && rule.principal !== '*'
     ? rule.principal
@@ -231,7 +239,9 @@ export function ProjectDetail({ id }: { id: string }): ReactNode {
       ? 'attached-ro'
       : (project.status === 'archived' ? 'archived' : null));
   const approvalCapabilities: PermissionCapabilityEntry[] = (permissions?.capabilities || [])
-    .filter((cap) => cap.tools.length > 0 && !cap.auto_allow);
+    // Non-auto capabilities need attention; an auto-allow capability that has
+    // a deny rule is restricted too and must be listed.
+    .filter((cap) => cap.tools.length > 0 && (!cap.auto_allow || cap.deny_rules > 0));
   const projectBlockedTools = new Set<string>(
     permProject
       ? permProject.blocked_tools
@@ -567,6 +577,28 @@ export function ProjectDetail({ id }: { id: string }): ReactNode {
                       const readOnlyRefused = cap.tools.some(
                         (tool) => projectBlockedTools.has(tool),
                       );
+                      const defaultText = t(capabilityDefaultKey(cap.default_outcome));
+                      const detailParts = [
+                        t('prj.perms.capabilities.tools', { tools: cap.tools.join(', ') }),
+                      ];
+                      if (readOnlyRefused) {
+                        detailParts.push(t('prj.perms.readonly.refused'));
+                      } else {
+                        // Default = what happens when no rule matches; rule
+                        // coverage below only applies when principal + scope
+                        // actually match.
+                        detailParts.push(defaultText);
+                        if (cap.allow_rules > 0) {
+                          detailParts.push(t('prj.perms.capabilities.covered_allow', {
+                            n: cap.allow_rules,
+                          }));
+                        }
+                        if (cap.deny_rules > 0) {
+                          detailParts.push(t('prj.perms.capabilities.deny_rules', {
+                            n: cap.deny_rules,
+                          }));
+                        }
+                      }
                       return (
                         <ListItem
                           key={cap.name}
@@ -577,17 +609,38 @@ export function ProjectDetail({ id }: { id: string }): ReactNode {
                                 variant={cap.risk === 'high' ? 'error' : 'warning'}
                                 label={t('prj.perms.capabilities.risk', { risk: cap.risk })}
                               />
-                              <Badge
-                                variant={readOnlyRefused || cap.denied_by_default ? 'error' : 'warning'}
-                                label={t(readOnlyRefused
-                                  ? 'prj.perms.readonly.refused'
-                                  : permissionOutcomeKey(cap.default_outcome))}
-                              />
+                              {readOnlyRefused ? (
+                                <Badge
+                                  variant="error"
+                                  label={t('prj.perms.readonly.refused')}
+                                />
+                              ) : (
+                                <>
+                                  <Badge
+                                    variant={cap.denied_by_default || cap.default_outcome === 'blocked' ? 'error' : 'warning'}
+                                    label={defaultText}
+                                  />
+                                  {cap.allow_rules > 0 ? (
+                                    <Badge
+                                      variant="success"
+                                      label={t('prj.perms.capabilities.allow_rules', {
+                                        n: cap.allow_rules,
+                                      })}
+                                    />
+                                  ) : null}
+                                  {cap.deny_rules > 0 ? (
+                                    <Badge
+                                      variant="error"
+                                      label={t('prj.perms.capabilities.deny_rules', {
+                                        n: cap.deny_rules,
+                                      })}
+                                    />
+                                  ) : null}
+                                </>
+                              )}
                             </HStack>
                           )}
-                          description={t('prj.perms.capabilities.tools', {
-                            tools: cap.tools.join(', '),
-                          })}
+                          description={detailParts.join(' · ')}
                         />
                       );
                     })}

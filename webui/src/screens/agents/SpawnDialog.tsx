@@ -24,6 +24,7 @@ import {
   normalizePermissions,
   outcomeLabel,
   outcomeVariant,
+  projectRuleCounts,
   type PermissionsView,
 } from './permissions';
 import { normalizeTasks, type AgentTask } from './types';
@@ -134,6 +135,9 @@ export function SpawnDialog({ isOpen, onOpenChange, projects }: SpawnDialogProps
     && permissions.project.id === projectId
     ? permissions.project
     : null;
+  // Project rule coverage; quiet when the permission request failed or the
+  // project payload has no rule summary.
+  const ruleCounts = projectInfo ? projectRuleCounts(permissions) : null;
   const actionRowsForRole = roleInfo
     ? actionRows(roleInfo.summary.actions).map((row) => ({
       ...row,
@@ -260,6 +264,21 @@ export function SpawnDialog({ isOpen, onOpenChange, projects }: SpawnDialogProps
                     ) : null}
                     {projectInfo && !projectInfo.read_only ? (
                       <Text size="xsm" color="secondary">{t('agents.spawn.perms.writable')}</Text>
+                    ) : null}
+                    {ruleCounts ? (
+                      <Text size="xsm" color="secondary">
+                        {projectInfo?.read_only
+                          ? t('agents.spawn.perms.rules_readonly', {
+                            allow: ruleCounts.allow,
+                            deny: ruleCounts.deny,
+                          })
+                          : ruleCounts.total > 0
+                          ? t('agents.spawn.perms.rules', {
+                            allow: ruleCounts.allow,
+                            deny: ruleCounts.deny,
+                          })
+                          : t('agents.spawn.perms.rules_none')}
+                      </Text>
                     ) : null}
                   </>
                 ) : null}

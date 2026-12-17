@@ -282,9 +282,11 @@ class FrontPermissionsTest(unittest.TestCase):
             "normalizeAgent",
             "normalizeApproval",
             "normalizeEvent",
+            "normalizeRuleLite",
             "splitRoleTools",
             "actionRows",
             "workspaceModeLabel",
+            "projectRuleCounts",
         ):
             self.assertIn(marker, self.perm_helpers, f"agents permissions helper lost {marker}")
         for marker in (
@@ -305,8 +307,177 @@ class FrontPermissionsTest(unittest.TestCase):
             "read_only_reason",
             "workspace_writable",
             "blocked_tools",
+            "rule_counts",
+            "allow_rules",
+            "deny_rules",
         ):
             self.assertIn(field, self.perm_helpers + self.project_data)
+        # Rule-count summary prefers project.rule_counts and falls back to
+        # rules[] when the backend omitted the summary.
+        self.assertIn("view.project.rule_counts", self.perm_helpers)
+        self.assertIn("rule.effect === 'allow'", self.perm_helpers)
+        self.assertIn("rule.effect === 'deny'", self.perm_helpers)
+
+    # -- task-6: rule coverage vs default policy -------------------------
+    def test_project_capabilities_show_rule_coverage_and_default_scope(
+            self) -> None:
+        # The capability list must render per-capability rule coverage, not
+        # only the default outcome.
+        for marker in (
+            "cap.allow_rules",
+            "cap.deny_rules",
+            "capabilityDefaultKey",
+            "prj.perms.capabilities.allow_rules",
+            "prj.perms.capabilities.deny_rules",
+            "prj.perms.capabilities.covered_allow",
+            "prj.perms.capabilities.default_ask",
+            "prj.perms.capabilities.default_deny",
+            "prj.perms.capabilities.default_blocked",
+            "!cap.auto_allow || cap.deny_rules > 0",
+            "readOnlyRefused",
+        ):
+            self.assertIn(marker, self.detail, f"capability coverage view lost {marker}")
+        # A capability with allow rules keeps its default next to coverage;
+        # deny rules are shown too.
+        self.assertIn("cap.allow_rules > 0 ?", self.detail)
+        self.assertIn("cap.deny_rules > 0 ?", self.detail)
+        self.assertIn("covered_allow", self.detail)
+        self.assertIn("defaultText", self.detail)
+        # Read-only refusal still wins over default/rule badges.
+        self.assertIn("readOnlyRefused ? (", self.detail)
+        self.assertIn("prj.perms.readonly.refused", self.detail)
+        # Wiring from the payload to the cap entries.
+        self.assertIn("allow_rules", self.project_data)
+        self.assertIn("deny_rules", self.project_data)
+
+        # Hint explains that "default" means "when no rule matched" and that
+        # rules match by principal + scope; zh and en both say it.
+        zh_hint = _dictionary_value(
+            self.projects_zh_part, "prj.perms.capabilities.hint") or ""
+        en_hint = _dictionary_value(
+            self.projects_en_part, "prj.perms.capabilities.hint") or ""
+        for phrase in ("默认", "未命中", "主体", "范围", "放行规则"):
+            self.assertIn(phrase, zh_hint, f"zh hint missing {phrase}")
+        for phrase in ("Default", "no rule matches", "principal and scope",
+                       "allow-rule"):
+            self.assertIn(phrase, en_hint, f"en hint missing {phrase}")
+        zh_title = _dictionary_value(
+            self.projects_zh_part, "prj.perms.capabilities.title") or ""
+        en_title = _dictionary_value(
+            self.projects_en_part, "prj.perms.capabilities.title") or ""
+        self.assertNotIn("仍需人工审批", zh_title)
+        self.assertIn("规则", zh_title)
+        self.assertIn("rule coverage", en_title)
+        # Count templates carry the placeholder and both languages differ.
+        for key in ("allow_rules", "deny_rules", "covered_allow"):
+            zh_val = _dictionary_value(
+                self.projects_zh_part, f"prj.perms.capabilities.{key}")
+            en_val = _dictionary_value(
+                self.projects_en_part, f"prj.perms.capabilities.{key}")
+            self.assertTrue(zh_val and en_val, f"{key} has no value")
+            self.assertIn("{n}", zh_val)
+            self.assertIn("{n}", en_val)
+            self.assertNotEqual(zh_val, en_val, f"{key} not translated")
+
+    def test_permissions_card_explains_default_policy_vs_project_rules(
+            self) -> None:
+        for marker in (
+            "projectRuleCounts",
+            "ruleCounts",
+            "agents.perms.rules_note",
+            "agents.perms.rules_none",
+            "agents.perms.rules_readonly_note",
+            "ruleCounts.total > 0",
+            "ruleCounts.allow",
+            "ruleCounts.deny",
+            "project?.read_only",
+        ):
+            self.assertIn(marker, self.card, f"permissions card lost rule note {marker}")
+        # The note renders only when project rule context exists (quiet
+        # degrade when the permission request failed / no project).
+        self.assertIn("{ruleCounts ? (", self.card)
+        # Existing jump buttons remain available.
+        self.assertIn("agents.perms.open_approvals", self.card)
+        self.assertIn("agents.perms.open_settings", self.card)
+        # Two-way binding from the payload: project.rule_counts preferred,
+        # rules[] used as fallback.
+        self.assertIn("project.rule_counts", self.perm_helpers)
+        self.assertIn("Array.isArray(view.rules)", self.perm_helpers)
+        zh_note = _dictionary_value(
+            self.agents_zh_part, "agents.perms.rules_note") or ""
+        en_note = _dictionary_value(
+            self.agents_en_part, "agents.perms.rules_note") or ""
+        for phrase in ("默认策略", "放行规则", "拒绝规则", "主体", "范围"):
+            self.assertIn(phrase, zh_note, f"zh rules note missing {phrase}")
+        for phrase in ("default policy", "allow rule", "deny rule",
+                       "principal/scope"):
+            self.assertIn(phrase, en_note, f"en rules note missing {phrase}")
+        self.assertIn("{allow}", zh_note)
+        self.assertIn("{deny}", zh_note)
+        self.assertNotEqual(zh_note, en_note)
+        zh_none = _dictionary_value(
+            self.agents_zh_part, "agents.perms.rules_none") or ""
+        en_none = _dictionary_value(
+            self.agents_en_part, "agents.perms.rules_none") or ""
+        self.assertIn("暂无", zh_none)
+        self.assertIn("no active allow rules", en_none)
+        # Read-only context must not promise "may auto-allow": writes/shell win.
+        zh_ro = _dictionary_value(
+            self.agents_zh_part, "agents.perms.rules_readonly_note") or ""
+        en_ro = _dictionary_value(
+            self.agents_en_part, "agents.perms.rules_readonly_note") or ""
+        self.assertIn("只读", zh_ro)
+        self.assertIn("拒绝", zh_ro)
+        self.assertIn("read-only", en_ro)
+        self.assertIn("refused", en_ro)
+        self.assertIn("{allow}", zh_ro)
+        self.assertIn("{deny}", zh_ro)
+
+    def test_spawn_dialog_shows_project_rule_summary_and_degrades(
+            self) -> None:
+        for marker in (
+            "projectRuleCounts",
+            "ruleCounts",
+            "agents.spawn.perms.rules",
+            "agents.spawn.perms.rules_none",
+            "agents.spawn.perms.rules_readonly",
+            "ruleCounts.total > 0",
+            "projectInfo?.read_only",
+            "projectInfo ? projectRuleCounts(permissions) : null",
+        ):
+            self.assertIn(marker, self.spawn,
+                          f"spawn dialog lost rule summary {marker}")
+        # Only shown once a project's permission payload is available; a failed
+        # fetch leaves ruleCounts null and renders nothing (quiet degrade).
+        self.assertIn("{ruleCounts ? (", self.spawn)
+        # Role summary now says "default" so the rule note has context.
+        zh_summary = _dictionary_value(
+            self.agents_zh_part, "agents.perms.role_summary") or ""
+        en_summary = _dictionary_value(
+            self.agents_en_part, "agents.perms.role_summary") or ""
+        self.assertIn("默认", zh_summary)
+        self.assertIn("Default", en_summary)
+        for key in ("agents.spawn.perms.rules", "agents.spawn.perms.rules_none"):
+            zh_val = _dictionary_value(self.agents_zh_part, key) or ""
+            en_val = _dictionary_value(self.agents_en_part, key) or ""
+            self.assertTrue(zh_val and en_val, f"{key} has no value")
+            self.assertNotEqual(zh_val, en_val, f"{key} not translated")
+        rules_zh = _dictionary_value(
+            self.agents_zh_part, "agents.spawn.perms.rules") or ""
+        self.assertIn("{allow}", rules_zh)
+        self.assertIn("{deny}", rules_zh)
+        self.assertIn("主体", rules_zh)
+        self.assertIn("范围", rules_zh)
+        ro_zh = _dictionary_value(
+            self.agents_zh_part, "agents.spawn.perms.rules_readonly") or ""
+        ro_en = _dictionary_value(
+            self.agents_en_part, "agents.spawn.perms.rules_readonly") or ""
+        self.assertIn("只读", ro_zh)
+        self.assertIn("拒绝", ro_zh)
+        self.assertIn("read-only", ro_en)
+        self.assertIn("{allow}", ro_zh)
+        self.assertIn("{deny}", ro_zh)
+        self.assertNotEqual(ro_zh, ro_en)
 
     # -- i18n ------------------------------------------------------------
     def test_agents_permission_keys_exist_in_both_languages_and_are_used(

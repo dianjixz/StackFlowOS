@@ -18,6 +18,7 @@ import { Text } from '@astryxdesign/core/Text';
 import { Cog6ToothIcon, ShieldCheckIcon } from '@heroicons/react/24/outline';
 import { t } from '../../i18n';
 import {
+  projectRuleCounts,
   splitRoleTools,
   workspaceModeLabel,
   type PermissionsView,
@@ -81,6 +82,10 @@ export function PermissionsCard({
     (tool) => tool.blocked_by_config && !blockedInProject.has(tool.name),
   );
   const unsupported = roleTools.filter((tool) => !tool.policy_supported);
+  // Project-level rule coverage: the tool groups above are the default policy;
+  // active project rules may auto-allow some of the "needs approval" tools
+  // (when their principal + scope match).  No project context -> stay quiet.
+  const ruleCounts = projectRuleCounts(permissions);
 
   return (
     <Card padding={3}>
@@ -128,6 +133,21 @@ export function PermissionsCard({
                   <Text size="xsm" color="secondary">{t('agents.perms.unsupported')}</Text>
                   <ToolBadges tools={unsupported} variant="error" />
                 </>
+              ) : null}
+              {ruleCounts ? (
+                <Text size="xsm" color="secondary">
+                  {project?.read_only
+                    ? t('agents.perms.rules_readonly_note', {
+                      allow: ruleCounts.allow,
+                      deny: ruleCounts.deny,
+                    })
+                    : ruleCounts.total > 0
+                    ? t('agents.perms.rules_note', {
+                      allow: ruleCounts.allow,
+                      deny: ruleCounts.deny,
+                    })
+                    : t('agents.perms.rules_none')}
+                </Text>
               ) : null}
             </VStack>
 

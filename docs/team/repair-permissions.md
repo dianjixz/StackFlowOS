@@ -26,10 +26,10 @@
 | `webui/src/screens/projects/types.ts` | 修改 | `ProjectPermissions` / 规则 / 能力条目类型 |
 | `webui/src/screens/projects/data.ts` | 修改 | `normalizeProjectPermissions`（拒绝畸形 payload） |
 | `webui/src/screens/projects/ProjectDetail.tsx` | 修改 | 新增 "Agent 权限" 区块（工作区访问、默认值、规则摘要、需审批/受限能力、attached-ro 说明、跳转） |
-| `webui/src/i18n/keys/agents.ts` | 修改 | 中英：`agents.perms.*`（42 键）+ `agents.spawn.perms.*`（9 键） |
-| `webui/src/i18n/keys/projects.ts` | 修改 | 中英：`prj.perms.*`（41 键） |
-| `tests/test_web_permissions.py` | 新增 | 15 个用例（真实 App + WebAPI 端到端 + strict config） |
-| `tests/test_front_permissions.py` | 新增 | 15 个用例（文本级前端/i18n/降级/只读守卫） |
+| `webui/src/i18n/keys/agents.ts` | 修改 | 中英：`agents.perms.*`（45 键）+ `agents.spawn.perms.*`（12 键） |
+| `webui/src/i18n/keys/projects.ts` | 修改 | 中英：`prj.perms.*`（48 键） |
+| `tests/test_web_permissions.py` | 新增 | 16 个用例（真实 App + WebAPI 端到端 + strict config + 拒绝规则覆盖） |
+| `tests/test_front_permissions.py` | 新增 | 18 个用例（文本级前端/i18n/降级/只读守卫 + task-6 规则覆盖） |
 | `docs/team/repair-permissions.md` | 新增 | 本交接 |
 
 未新建 keys 文件；未改 `pi.ts` / `extra.ts`；未改现有屏幕布局结构（仅在
@@ -297,7 +297,13 @@ blocked_tools=[]`；archived 项目：`read_only_reason="archived"` 且 `blocked
 - 内容：
   - **角色工具**：`tools_count` 徽标；`低风险自动放行`（success badges）、
     `仍需人工审批`（warning badges）、`只读项目：直接拒绝`、`配置已禁用`、
-    `策略未注册` 分组。
+    `策略未注册` 分组。工具分组下方按项目规则覆盖加一句说明（task-6）：
+    + 有生效规则时：`以上为默认策略；本项目生效放行规则 {allow} 条、拒绝规则
+      {deny} 条，可能自动放行部分能力（规则按主体/范围匹配，以审批/执行结果为准）`；
+    + 无生效规则时：`以上为默认策略；本项目暂无生效放行规则，中/高风险动作仍需审批`；
+    + 只读项目：`以上为默认策略；本项目为只读，写文件/删除/shell 会被直接拒绝，
+      即使存在放行规则也不会执行（放行规则 {allow} 条、拒绝规则 {deny} 条）`；
+    + 无项目上下文 / 权限请求失败时该句不渲染（安静降级）。
   - **项目访问**：`可写`/`只读` + 模式（托管目录/外部目录·只读/外部目录·可写）+
     只读/可写说明。只读项目下，`fs.write`/`fs.delete`/`shell.exec` 从"需审批"
     改标为"只读项目：直接拒绝"。
@@ -317,13 +323,18 @@ blocked_tools=[]`；archived 项目：`read_only_reason="archived"` 且 `blocked
   `project_id` 重新请求（取项目读写模式）；失败 `console.warn` 并显示
   `agents.spawn.perms.unavailable`，不影响提交派工。
 - 内容：
-  - 角色工具总数、`自动放行 {auto} 项 · 需审批 {approval} 项`；
+  - 角色工具总数、`默认自动放行 {auto} 项 · 默认需审批 {approval} 项`
+    （明确这是默认策略，不是最终结果）；
   - 逐行动作：读/写/删/执行命令/联网/派工/终止/修改项目/写记忆/调用能力；
     默认结果徽标（自动放行 / 需人工审批 / 默认拒绝 / 配置已禁用）；
   - 选择项目后：
     - 只读项目（attached-ro / archived）：Banner 说明"写文件与 shell 会被直接
       拒绝，不会弹出审批"；动作表中 write/shell/delete 改标"只读项目：直接拒绝"；
-    - 可写项目：提示"写文件与 shell 仍需按规则审批，高风险动作必须人工放行"。
+    - 可写项目：提示"写文件与 shell 仍需按规则审批，高风险动作必须人工放行"；
+    - 项目规则数摘要（task-6，取 `project.rule_counts`）：有规则时显示
+      `本项目生效放行规则 {allow} 条、拒绝规则 {deny} 条，按主体/范围匹配后可能
+      自动放行部分动作`；无规则时显示"本项目暂无生效放行规则，中/高风险动作仍需
+      审批"；`rule_counts` 缺失或权限请求失败时不渲染该行（安静降级）。
 
 ### 2.3 项目详情 "Agent 权限" 区块（`ProjectDetail.tsx`）
 
@@ -343,12 +354,22 @@ blocked_tools=[]`；archived 项目：`read_only_reason="archived"` 且 `blocked
   3. **生效中的放行 / 拒绝规则**：条数徽标；前 5 条 `allow/deny` 规则（能力名 +
      主体/范围/备注摘要，`scope` 展开并截断）；为空时说明"低风险只读自动放行，
      其余按默认值审批"；超过 5 条提示剩余数量并引导到审批规则页。
-  4. **仍需人工审批 / 受限的能力**：取 `capabilities` 中有 Agent 工具且非
-     `auto_allow` 的项（shell.exec / fs.write / fs.delete / net.fetch /
-     agent.spawn / agent.kill / project.update / project.archive / data.write 等），
-     显示风险、默认结果；只读项目下涉及 `blocked_tools` 的能力改标
-     `只读项目：直接拒绝`；若存在 `unregistered_capabilities`，额外显示
-     warning Banner（当前为 0，`capability.call` 已由 task-1 注册为 low）。
+  4. **能力默认结果与规则覆盖**（task-6 更新；原"仍需人工审批 / 受限的能力"）：
+     取 `capabilities` 中有 Agent 工具且（非 `auto_allow` **或** `deny_rules > 0`）
+     的项（shell.exec / fs.write / fs.delete / net.fetch / agent.spawn /
+     agent.kill / project.update / project.archive / data.write 等）。
+     - 每项保留**默认结果**徽标（`默认需审批` / `默认拒绝` / `默认自动放行` /
+       `默认配置禁用`）与风险徽标；
+     - 若 `allow_rules > 0`：显示 success 徽标 `有 {n} 条放行规则`，描述追加
+       `已由 {n} 条规则放行`（如 `工具：fs.write · 默认需审批 · 已由 1 条规则放行`）；
+     - 若 `deny_rules > 0`：显示 error 徽标 `有 {n} 条拒绝规则`；
+     - 无任何规则覆盖的非自动项仍只显示默认结果（`默认需审批` 等）；
+     - **只读项目优先**：涉及 `blocked_tools` 的能力只显示
+       `只读项目：直接拒绝`（不显示放行规则徽标，避免暗示可写）；
+     - 标题/hint 明确：默认结果 = 未命中规则时；规则按主体与范围匹配，范围不匹配
+       时仍会进入审批或被拒；带放行规则徽标只是"可能自动放行"；
+     - 若存在 `unregistered_capabilities`，额外显示 warning Banner（当前为 0，
+       `capability.call` 已由 task-1 注册为 low）。
   5. 失败/加载中：已加载的读写模式仍显示（来自项目卡），权限明细位置显示
      `prj.perms.loading` 或 `prj.perms.unavailable`。
 
@@ -368,8 +389,8 @@ $ python3 -m py_compile stackflowos/permission_view.py stackflowos/web/api.py
 PY_COMPILE_OK
 
 $ python3 -m pytest -q tests/test_front_i18n.py tests/test_front_permissions.py tests/test_web_permissions.py
-.....................................                                    [100%]
-37 passed in 6.56s
+.........................................                                [100%]
+41 passed
 
 $ cd webui && npx tsc -b --noEmit
 TSC_OK
@@ -386,9 +407,9 @@ $ cd webui && npx vite build --outDir /tmp/sfo-webui-perm-check --emptyOutDir
 ✓ built in 3.04s          # 仅构建到 /tmp 验证 bundle，未写 webassets，随后删除
 ```
 
-### 3.2 `tests/test_web_permissions.py`（15 个用例）
+### 3.2 `tests/test_web_permissions.py`（16 个用例）
 
-- `PermissionsApiTests`（14）：真实 `App` + `WebAPI`（临时 state、空 skills/plugins/mcp、
+- `PermissionsApiTests`（15）：真实 `App` + `WebAPI`（临时 state、空 skills/plugins/mcp、
   植入敏感 config；1 个 managed 项目 + 1 个 attached-ro 项目 + 1 个过滤用项目；
   coder/tester/architect/other-coder 四个 Agent；4 条 pending 审批）。
   - 角色矩阵与 `ROLES`/`TOOLS` 一致、`project.delete` 不被任何角色允许、角色
@@ -405,14 +426,18 @@ $ cd webui && npx vite build --outDir /tmp/sfo-webui-perm-check --emptyOutDir
     最新在前、限 10 条）；
   - 坏参数/404/viewer 可读/空白过滤；
   - 只读性：调用前后 rules、pending approvals、agents、`eventlog.last_seq` 不变；
-  - 纯函数 `build_permission_view(..., now_ms=...)` 可注入时钟。
+  - 纯函数 `build_permission_view(..., now_ms=...)` 可注入时钟；
+  - task-6：`test_auto_allow_capability_with_deny_rule_exposes_rule_counts`
+    验证默认 `auto_allow` 的低风险能力被 deny 规则覆盖时仍暴露
+    `deny_rules=1`（前端据此把它列入受限列表）；并校验无规则场景下
+    `capabilities[].allow_rules/deny_rules` 均为 0。
 - `PermissionsStrictConfigTests`（1）：`auto_allow_low=false`、medium/high 默认 deny、
   `allow_shell=false`、`sandbox=bwrap`、自定义 `operator.shell_commands`：
   默认值/工具/能力与策略一致；`shell.exec` 报 `blocked`/`blocked_by_config`
   且 action shell 为 `blocked`、coder summary 计数自洽；策略层对 shell 的默认
   结果仍是 `deny`（配置硬拦截优先于策略，已注明）。
 
-### 3.3 `tests/test_front_permissions.py`（15 个用例）
+### 3.3 `tests/test_front_permissions.py`（18 个用例）
 
 文本级守卫（不运行 React 树，沿用 `tests/_frontend.py`）：
 - client 端 `getPermissions` 为纯 GET 且带 `project_id`/`agent_id`；
@@ -423,6 +448,18 @@ $ cd webui && npx vite build --outDir /tmp/sfo-webui-perm-check --emptyOutDir
 - SpawnDialog 选择角色后展示摘要、随项目 refetch、只读项目改标拒绝、失败不弹错；
 - ProjectDetail 区块、attached-ro/archived 文案、只读拒绝覆盖、需审批能力过滤、
   规则/能力字段、`permissionsSection` 实际渲染、刷新联动、无 toast 降级；
+- task-6：
+  - `test_project_capabilities_show_rule_coverage_and_default_scope`：能力列表
+    渲染 `cap.allow_rules/deny_rules`、默认徽标、`有 N 条放行/拒绝规则`、
+    `已由 N 条规则放行` 与只读优先；hint 中英均说明"默认=未命中规则"及"按主体
+    与范围匹配"；过滤条件含 `!cap.auto_allow || cap.deny_rules > 0`；
+  - `test_permissions_card_explains_default_policy_vs_project_rules`：卡片规则
+    说明用 `projectRuleCounts`（`project.rule_counts` 优先、`rules[]` 回退）、
+    文案含默认策略/放行/拒绝/主体/范围，保留跳转，无项目上下文时安静降级；
+  - `test_spawn_dialog_shows_project_rule_summary_and_degrades`：派工弹窗按
+    `projectInfo.rule_counts` 展示规则摘要、失败/缺失时不渲染；角色摘要明确
+    "默认"；中英键与 `{allow}`/`{deny}` 占位符齐全；
+  - 原 15 例全部保留并通过。
 - 两个 normaliser 字段完整；
 - `agents.perms.*`/`agents.spawn.perms.*`/`prj.perms.*` 中英键齐全、被屏幕源码引用、
   关键文案英译非中文、所有新 `t('...')` 字面量均能在合并字典解析、未新增 keys 文件；
@@ -461,6 +498,17 @@ $ cd webui && npx vite build --outDir /tmp/sfo-webui-perm-check --emptyOutDir
   具体调用可能因 scope 升级风险（workspace 外路径、危险 shell 命令、私网 URL）
   或生效规则而不同。UI 使用"默认"措辞；未逐 scope 预演。要精确到某次动作，
   仍需看审批弹窗/审批详情（含 `policy.matched_rule`）。
+- **`allow_rules` / `deny_rules` 是规则条数，不是"必然放行/必然拒绝"**（task-6）：
+  计数按能力聚合当前查询范围内 `relevant` 的 active 规则，包含不同主体/不同
+  scope（如 p-3 的 `shell.exec` 有 6 条放行规则，但分别绑定 `command_regex`/
+  `path_prefix`/主体）；范围不匹配时仍走默认结果或拒绝。因此 UI 用"有 N 条放行
+  规则 / 已由 N 条规则放行"而非"已放行"，并在 hint 说明按主体/范围匹配。
+- **能力列表只列"非自动放行或带拒绝规则"的能力**：默认自动放行的低风险能力
+  （如 `fs.read`）即使有 allow 规则也不在能力列表重复出现（规则区仍会列出）；
+  若它带 deny 规则则会出现在能力列表并标出拒绝规则数。
+- **卡片/派工弹窗的规则计数是项目级**：优先取 `project.rule_counts`（含其他
+  主体的项目相关规则）；仅当后端未返回 `rule_counts` 时回退 `rules[]`（agent
+  视角下是 agent 相关规则，语义略窄），后端当前总会返回 `rule_counts`。
 - **`allow_shell=false` 时规则仍可能显示**：`rules[]` 如实列出 active 规则（即使
   该能力已被配置禁用）；UI 在只读/配置禁用时以 `blocked`/`blocked_by_config`
   覆盖显示，但规则列表本身未隐藏，可能让用户疑惑"为什么有 allow 规则还被拒"。
@@ -499,3 +547,102 @@ $ cd webui && npx vite build --outDir /tmp/sfo-webui-perm-check --emptyOutDir
   `agent.recent_events`（已脱敏、限量）；若希望更精确的"某动作会不会被放行"，
   可在审批规则页/动作预演中复用 `permission_view` 的规则相关性辅助函数，但仍需
   保证不绕过 `PolicyEngine` 的实时判定。
+
+## 6. 续修（task-6）：能力"需人工审批"反映规则覆盖
+
+### 6.1 问题（live 页面验证，p-3）
+
+- p-3（attached-rw 到 repo）实测 `GET /api/permissions?project_id=p-3`：
+  `rule_summary={active:13, relevant:13, allow:13, deny:0}`，
+  `project.rule_counts={allow:13, deny:0, total:13}`；`capabilities[]` 已带
+  `allow_rules`：`shell.exec=6`、`agent.spawn=1`、`project.update=1`、
+  `data.write=1`、`fs.write=1`、`data.read=1`、`fs.list=1`、`fs.read=1`。
+- 但项目详情"仍需人工审批 / 受限的能力"只看 `default_outcome`，仍把
+  `fs.write/agent.spawn/project.update/data.write/shell.exec` 等一律显示为
+  "需人工审批"，与上方 13 条生效 allow 规则自相矛盾；`PermissionsCard` /
+  `SpawnDialog` 也只展示默认 auto/ask，没有"项目生效规则可能覆盖默认"的提示。
+
+### 6.2 改动（仅前端 + 测试；未改后端）
+
+后端 `permission_view` 已提供所需数据（`capabilities[].allow_rules/deny_rules`、
+`project.rule_counts`、`rules[]`），因此本轮**未改后端**，只把已有数据接到 UI：
+
+1. **项目详情能力列表**（`ProjectDetail.tsx`，标题改为"能力默认结果与规则覆盖"）：
+   - 过滤条件：`cap.tools.length > 0 && (!cap.auto_allow || cap.deny_rules > 0)`；
+   - 默认结果徽标使用"默认…"措辞（`默认需审批`/`默认拒绝`/`默认自动放行`/
+     `默认配置禁用`），保留原默认语义；
+   - 有 allow 规则：success 徽标 `有 {n} 条放行规则`；描述追加
+     `已由 {n} 条规则放行`（例如 `工具：fs.write · 默认需审批 · 已由 1 条规则放行`）；
+   - 有 deny 规则：error 徽标 `有 {n} 条拒绝规则`，描述同步追加；
+   - 只读项目仍优先：涉及 `blocked_tools` 的能力只显示 `只读项目：直接拒绝`
+     （不显示放行/拒绝规则徽标，避免暗示可写）；
+   - hint 明确："默认 = 未命中任何规则时；规则按主体与范围匹配，范围不匹配时仍会
+     进入审批或被拒；带放行规则徽标只是可能自动放行，以实际匹配与执行结果为准；
+     配置禁用的能力即使有规则也会被拒绝"。
+2. **对话侧栏 `PermissionsCard`**：角色工具分组下新增规则说明（来自
+   `projectRuleCounts(permissions)`：优先 `project.rule_counts`，缺失时回退
+   `rules[]` 的 allow/deny 计数）：
+   - 有规则：`以上为默认策略；本项目生效放行规则 {allow} 条、拒绝规则 {deny} 条，
+     可能自动放行部分能力（规则按主体/范围匹配，以审批/执行结果为准）`；
+   - 无规则：`以上为默认策略；本项目暂无生效放行规则，中/高风险动作仍需审批`；
+   - 只读项目：改用 `以上为默认策略；本项目为只读，写文件/删除/shell 会被直接拒绝，
+     即使存在放行规则也不会执行（放行规则 {allow} 条、拒绝规则 {deny} 条）`，避免与
+     只读拒绝自相矛盾；
+   - 无项目上下文或权限请求失败：不渲染该句（安静降级）；审批中心/设置跳转保留。
+3. **派工弹窗 `SpawnDialog`**：
+   - 角色摘要改为 `默认自动放行 {auto} 项 · 默认需审批 {approval} 项`；
+   - 选中项目并拿到 `project.rule_counts` 后追加规则摘要：
+     `本项目生效放行规则 {allow} 条、拒绝规则 {deny} 条，按主体/范围匹配后可能
+     自动放行部分动作`；无规则时 `本项目暂无生效放行规则，中/高风险动作仍需审批`；
+     只读项目改用"本项目为只读：写文件/删除/shell 会被直接拒绝，即使存在放行规则
+     也不会执行"的措辞；
+   - `rule_counts` 缺失或权限请求失败时不渲染该行（安静降级，不影响派工）。
+4. **i18n**：
+   - `projects.ts` 新增 `prj.perms.capabilities.{allow_rules,deny_rules,covered_allow,
+     default_allow,default_ask,default_deny,default_blocked}`，更新
+     `capabilities.title/hint`；
+   - `agents.ts` 新增 `agents.perms.{rules_note,rules_none,rules_readonly_note}` 与
+     `agents.spawn.perms.{rules,rules_none,rules_readonly}`，更新
+     `agents.perms.role_summary`（加"默认"）；中英对齐；键数：
+     `agents.perms.*` 45、`agents.spawn.perms.*` 12、
+     `prj.perms.*` 48。
+5. **前端数据层**（`agents/permissions.ts`）：`rules` 由 `unknown[]` 规范化为
+   `PermissionRuleLite[]`；新增 `projectRuleCounts()`（`rule_counts` 优先、`rules[]`
+   回退、无项目返回 `null`）。
+
+### 6.3 验证
+
+```console
+$ python3 -m pytest -q tests/test_front_i18n.py tests/test_front_permissions.py tests/test_web_permissions.py
+.........................................                                [100%]
+41 passed                   # 7 i18n + 18 front + 16 web
+
+$ cd webui && npx tsc -b --noEmit
+TSC_OK
+```
+
+- `tests/test_web_permissions.py` 新增 1 例：
+  `test_auto_allow_capability_with_deny_rule_exposes_rule_counts`（默认 auto 的
+  `fs.read` 被 deny 规则覆盖时 `deny_rules=1`、`rule_counts.deny=1`，agent 视角同样
+  可见）；原 15 例保留。
+- `tests/test_front_permissions.py` 新增 3 例（能力规则覆盖与默认语义、卡片规则
+  说明与降级、派工弹窗规则摘要与降级）；原 15 例保留，共 18 例。
+- 未跑全量 pytest、未构建 webassets、未做 git 写操作、未改后端。
+- 用 live `GET /api/permissions?project_id=p-3` 数据（13 条 allow 规则）核对
+  新渲染逻辑：10 个能力行中 `shell.exec` 显示"默认需审批 + 有 6 条放行规则"，
+  `fs.write` / `agent.spawn` / `project.update` / `data.write` 各显示
+  "默认需审批 + 有 1 条放行规则"，`agent.kill`/`fs.delete`/`project.delete`/
+  `net.fetch`/`project.archive` 无规则覆盖仍为"默认需审批"；不再出现
+  "所有能力一律需人工审批"的矛盾。
+
+### 6.4 残余
+
+- 规则计数只是"条数"：命中取决于主体与 scope；如 p-3 的 `shell.exec` 6 条规则
+  分别按 `command_regex`/`path_prefix` 生效，UI 已用"可能自动放行/以实际匹配与
+  执行结果为准"措辞，不承诺每次放行。
+- `projectRuleCounts` 的 `rules[]` 回退在 agent 视角下统计的是 agent 相关规则
+  （后端缺失 `rule_counts` 时才会触发；当前后端总会返回 `project.rule_counts`）。
+- 自动放行的低风险能力即使有 allow 规则也不重复出现在能力列表（规则区仍列出）；
+  若带 deny 规则则会进入列表并显示拒绝规则数。
+- 规则列表仍只展示前 5 条 + 剩余数量（完整列表在审批规则页）；能力列表展示全部
+  非自动/带拒绝规则的能力（当前 p-3 为 10 项）。

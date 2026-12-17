@@ -303,6 +303,10 @@ class PermissionsApiTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(matrix[name]["auto_allow"],
                              decision.outcome == "allow")
             self.assertFalse(matrix[name]["blocked_by_config"])
+            self.assertIsInstance(matrix[name]["allow_rules"], int)
+            self.assertIsInstance(matrix[name]["deny_rules"], int)
+            self.assertEqual(matrix[name]["allow_rules"], 0)
+            self.assertEqual(matrix[name]["deny_rules"], 0)
         # Static read-only blocking flags match the worker executor.
         for name in READ_ONLY_BLOCKED_TOOLS:
             self.assertTrue(matrix[name]["blocked_in_read_only"], name)
@@ -589,6 +593,39 @@ class PermissionsApiTests(unittest.IsolatedAsyncioTestCase):
                       {rule["id"] for rule in data["rules"]})
         self.assertNotIn(rules["coder_write"].id,
                          {rule["id"] for rule in data["rules"]})
+
+    async def test_auto_allow_capability_with_deny_rule_exposes_rule_counts(
+            self) -> None:
+        """A deny rule can restrict an otherwise auto-allowed capability.
+
+        The UI lists a capability when it is non-auto *or* carries deny rules;
+        that only works if the view keeps exposing per-capability counts even
+        when ``default_outcome`` stays ``allow``.
+        """
+        deny = self.app.policy.add_rule(
+            effect="deny", capability="fs.read", principal="agent-coder-*",
+            scope={"project_id": self.pid}, risk_max="high",
+            note="coder may not read")
+        data = await self.data(project_id=self.pid)
+        caps = {entry["name"]: entry for entry in data["capabilities"]}
+        fs_read = caps["fs.read"]
+        self.assertEqual(fs_read["risk"], "low")
+        # Default (no rule) is still auto-allow...
+        self.assertEqual(fs_read["default_outcome"], "allow")
+        self.assertTrue(fs_read["auto_allow"])
+        self.assertFalse(fs_read["needs_approval"])
+        # ...but the deny rule is visible on the capability for the UI.
+        self.assertEqual(fs_read["allow_rules"], 0)
+        self.assertEqual(fs_read["deny_rules"], 1)
+        self.assertEqual(data["rule_summary"]["deny"], 1)
+        self.assertEqual(data["project"]["rule_counts"]["deny"], 1)
+        self.assertEqual(
+            [rule["id"] for rule in data["project"]["deny_rules"]], [deny.id])
+        # Agent-scoped view also reports the relevant deny rule.
+        agent_data = await self.data(agent_id=self.coder.id)
+        agent_caps = {entry["name"]: entry for entry in agent_data["capabilities"]}
+        self.assertEqual(agent_caps["fs.read"]["deny_rules"], 1)
+        self.assertIn(deny.id, {rule["id"] for rule in agent_data["rules"]})
 
     async def test_grant_rule_from_approval_is_visible_and_resolves_pending(
             self) -> None:
