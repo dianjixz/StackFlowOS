@@ -13,7 +13,10 @@ import type {
   GitCommit,
   GitState,
   HealthReport,
+  PermissionCapabilityEntry,
+  PermissionRuleRow,
   ProjectCard,
+  ProjectPermissions,
   Task,
 } from './types';
 
@@ -294,5 +297,158 @@ export function normalizeHealth(payload: unknown): HealthReport {
     checks: Array.isArray(data.checks) ? data.checks : [],
     not_ready_reasons: Array.isArray(data.not_ready_reasons) ? data.not_ready_reasons.map(text) : [],
     next_actions: Array.isArray(data.next_actions) ? data.next_actions.map(text) : [],
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* agent permissions view                                              */
+/* ------------------------------------------------------------------ */
+
+function permRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function permText(value: unknown, fallback = ''): string {
+  return value === undefined || value === null ? fallback : String(value);
+}
+
+function permNumber(value: unknown, fallback = 0): number {
+  const num = Number(value);
+  return Number.isFinite(num) ? num : fallback;
+}
+
+function permBool(value: unknown, fallback = false): boolean {
+  return value === undefined || value === null ? fallback : Boolean(value);
+}
+
+function permStringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.map((item) => String(item)) : [];
+}
+
+function normalizePermissionRule(value: unknown): PermissionRuleRow | null {
+  const row = permRecord(value);
+  if (!row) return null;
+  const id = permText(row.id);
+  if (!id) return null;
+  return {
+    id,
+    effect: permText(row.effect, 'allow'),
+    capability: permText(row.capability),
+    principal: permText(row.principal, '*'),
+    scope: permRecord(row.scope) || {},
+    risk_max: permText(row.risk_max, 'high'),
+    note: permText(row.note),
+    source: permText(row.source, 'rule'),
+    created_by: permText(row.created_by),
+    created_at: permNumber(row.created_at),
+    expires_at: row.expires_at === undefined || row.expires_at === null ? null : permNumber(row.expires_at),
+    uses_left: row.uses_left === undefined || row.uses_left === null ? null : permNumber(row.uses_left),
+    active: permBool(row.active, true),
+    applies_to_project: permBool(row.applies_to_project, true),
+    applies_to_agent: permBool(row.applies_to_agent, true),
+    relevant: permBool(row.relevant, true),
+  };
+}
+
+function normalizePermissionRuleList(value: unknown): PermissionRuleRow[] {
+  if (!Array.isArray(value)) return [];
+  return value.map(normalizePermissionRule).filter((item): item is PermissionRuleRow => item !== null);
+}
+
+function normalizePermissionCapability(value: unknown): PermissionCapabilityEntry | null {
+  const row = permRecord(value);
+  if (!row) return null;
+  const name = permText(row.name);
+  if (!name) return null;
+  return {
+    name,
+    risk: permText(row.risk, 'low'),
+    description: permText(row.description),
+    default_outcome: permText(row.default_outcome, 'ask'),
+    auto_allow: permBool(row.auto_allow),
+    needs_approval: permBool(row.needs_approval),
+    denied_by_default: permBool(row.denied_by_default),
+    blocked_by_config: permBool(row.blocked_by_config),
+    blocked_in_read_only: permBool(row.blocked_in_read_only),
+    tools: permStringList(row.tools),
+    allow_rules: permNumber(row.allow_rules),
+    deny_rules: permNumber(row.deny_rules),
+  };
+}
+
+/** Normalise `GET /api/permissions?project_id=...` for the detail screen. */
+export function normalizeProjectPermissions(payload: unknown): ProjectPermissions | null {
+  const data = permRecord(payload);
+  if (!data) return null;
+  if (!Array.isArray(data.roles) || !Array.isArray(data.capabilities)) return null;
+  const security = permRecord(data.security) || {};
+  const defaults = permRecord(data.defaults) || {};
+  const projectRaw = permRecord(data.project);
+  let project: ProjectPermissions['project'] = null;
+  if (projectRaw) {
+    const id = permText(projectRaw.id);
+    const rules = normalizePermissionRuleList(projectRaw.rules);
+    const allowRules = normalizePermissionRuleList(projectRaw.allow_rules);
+    const denyRules = normalizePermissionRuleList(projectRaw.deny_rules);
+    const counts = permRecord(projectRaw.rule_counts) || {};
+    if (id) {
+      project = {
+        id,
+        workspace_mode: permText(projectRaw.workspace_mode, 'managed'),
+        external: permBool(projectRaw.external),
+        writable: permBool(projectRaw.writable),
+        read_only: permBool(projectRaw.read_only, !permBool(projectRaw.writable)),
+        read_only_reason: projectRaw.read_only_reason === undefined || projectRaw.read_only_reason === null
+          ? null : String(projectRaw.read_only_reason),
+        workspace_exists: permBool(projectRaw.workspace_exists),
+        workspace_writable: permBool(projectRaw.workspace_writable),
+        blocked_tools: permStringList(projectRaw.blocked_tools),
+        rules,
+        allow_rules: allowRules.length ? allowRules : rules.filter((rule) => rule.effect === 'allow'),
+        deny_rules: denyRules.length ? denyRules : rules.filter((rule) => rule.effect === 'deny'),
+        rule_counts: {
+          allow: permNumber(counts.allow, allowRules.length),
+          deny: permNumber(counts.deny, denyRules.length),
+          total: permNumber(counts.total, rules.length),
+        },
+        pending_count: permNumber(projectRaw.pending_count),
+      };
+    }
+  }
+  return {
+    schema: permText(data.schema),
+    defaults: {
+      low: permText(defaults.low, 'ask'),
+      medium: permText(defaults.medium, 'ask'),
+      high: permText(defaults.high, 'ask'),
+    },
+    security: {
+      auto_allow_low: permBool(security.auto_allow_low),
+      allow_shell: permBool(security.allow_shell),
+      sandbox: permText(security.sandbox, 'off'),
+      medium_default: permText(security.medium_default, 'ask'),
+      high_default: permText(security.high_default, 'ask'),
+    },
+    capabilities: data.capabilities
+      .map(normalizePermissionCapability)
+      .filter((item): item is PermissionCapabilityEntry => item !== null),
+    unregistered_capabilities: Array.isArray(data.unregistered_capabilities)
+      ? data.unregistered_capabilities.flatMap((item): Array<{ capability: string; tools: string[]; roles: string[] }> => {
+        const entry = permRecord(item);
+        if (!entry) return [];
+        const capability = permText(entry.capability);
+        if (!capability) return [];
+        return [{
+          capability,
+          tools: permStringList(entry.tools),
+          roles: permStringList(entry.roles),
+        }];
+      })
+      : [],
+    rules: normalizePermissionRuleList(data.rules),
+    project,
+    pending_count: permNumber(data.pending_count),
   };
 }

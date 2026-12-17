@@ -16,6 +16,7 @@ from typing import Any, Awaitable, Callable
 
 from ..errors import BadRequest, Denied, SfoError
 from ..extensions import extension_routes
+from ..permission_view import build_permission_view
 from ..protocol import now_ms
 from ..util.logging import get_logger
 
@@ -316,6 +317,7 @@ class WebAPI:
         r("GET", r"/api/rules", self.rules_list)
         r("POST", r"/api/rules", self.rules_create)
         r("DELETE", r"/api/rules/([^/]+)", self.rules_delete)
+        r("GET", r"/api/permissions", self.permissions_view)
 
         r("GET", r"/api/units", self.units_list)
         r("POST", r"/api/units/([^/]+)/kill", self.unit_kill)
@@ -561,6 +563,20 @@ class WebAPI:
 
     async def rules_delete(self, match, query, body):
         return _ok({"deleted": self.app.policy.delete_rule(match.group(1))})
+
+    async def permissions_view(self, match, query, body):
+        """Read-only visibility into roles, defaults, rules and pending work.
+
+        Viewer-readable by design: every handler in this module is GET-safe and
+        ``permission_view`` never mutates policy or approvals.  IDs are
+        validated in ``permission_view.build_permission_view`` (bad format ->
+        400, unknown project/agent -> 404).
+        """
+        return _ok(build_permission_view(
+            self.app,
+            project_id=query.get("project_id"),
+            agent_id=query.get("agent_id"),
+        ))
 
     async def units_list(self, match, query, body):
         include = self._unit_include(query.get("include"))

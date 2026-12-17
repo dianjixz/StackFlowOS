@@ -4,17 +4,32 @@
  */
 
 import { useEffect, useState, type ReactNode } from 'react';
+import { Badge } from '@astryxdesign/core/Badge';
+import { Banner } from '@astryxdesign/core/Banner';
+import { Card } from '@astryxdesign/core/Card';
 import { Dialog, DialogHeader } from '@astryxdesign/core/Dialog';
 import { Selector } from '@astryxdesign/core/Selector';
 import { Button } from '@astryxdesign/core/Button';
 import { HStack, VStack } from '@astryxdesign/core/Layout';
+import { Text } from '@astryxdesign/core/Text';
 import { api } from '../../api/client';
 import { t } from '../../i18n';
 import { loadState, type Project } from '../../state/store';
 import { roleLabel, statusLabel } from '../../ui/format';
 import { toast, toastError } from '../../ui/toast';
 import { ROLE_ORDER } from './common';
+import {
+  actionLabel,
+  actionRows,
+  normalizePermissions,
+  outcomeLabel,
+  outcomeVariant,
+  type PermissionsView,
+} from './permissions';
 import { normalizeTasks, type AgentTask } from './types';
+
+/** Actions the worker executor refuses in a read-only workspace. */
+const READ_ONLY_ACTIONS = new Set(['write', 'shell', 'delete']);
 
 export interface SpawnDialogProps {
   isOpen: boolean;
@@ -28,6 +43,9 @@ export function SpawnDialog({ isOpen, onOpenChange, projects }: SpawnDialogProps
   const [taskId, setTaskId] = useState<string | null>(null);
   const [tasks, setTasks] = useState<AgentTask[]>([]);
   const [tasksLoading, setTasksLoading] = useState(false);
+  const [permissions, setPermissions] = useState<PermissionsView | null>(null);
+  const [permissionsLoading, setPermissionsLoading] = useState(false);
+  const [permissionsError, setPermissionsError] = useState('');
   const [errors, setErrors] = useState<{ role?: string; project?: string }>({});
   const [busy, setBusy] = useState(false);
 
@@ -38,9 +56,34 @@ export function SpawnDialog({ isOpen, onOpenChange, projects }: SpawnDialogProps
     setProjectId(null);
     setTaskId(null);
     setTasks([]);
+    setPermissions(null);
+    setPermissionsError('');
     setErrors({});
     setBusy(false);
   }, [isOpen]);
+
+  /* Role/permission summary follows the selected project (read-only vs writable).
+   * Failures degrade quietly: dispatch itself must not depend on this panel. */
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    let alive = true;
+    setPermissionsLoading(true);
+    api.getPermissions({ projectId: projectId || '' })
+      .then((data) => {
+        if (!alive) return;
+        setPermissions(normalizePermissions(data));
+        setPermissionsError('');
+      })
+      .catch((error) => {
+        if (!alive) return;
+        console.warn('[agents] could not load permission summary for spawn dialog', error);
+        setPermissionsError(error instanceof Error ? error.message : String(error));
+      })
+      .finally(() => {
+        if (alive) setPermissionsLoading(false);
+      });
+    return () => { alive = false; };
+  }, [isOpen, projectId]);
 
   /* The task list follows the selected project. */
   useEffect(() => {
@@ -83,6 +126,20 @@ export function SpawnDialog({ isOpen, onOpenChange, projects }: SpawnDialogProps
       setBusy(false);
     }
   };
+
+  const roleInfo = role && permissions
+    ? permissions.roles.find((item) => item.name === role) || null
+    : null;
+  const projectInfo = projectId && permissions && permissions.project
+    && permissions.project.id === projectId
+    ? permissions.project
+    : null;
+  const actionRowsForRole = roleInfo
+    ? actionRows(roleInfo.summary.actions).map((row) => ({
+      ...row,
+      refused: Boolean(projectInfo?.read_only) && READ_ONLY_ACTIONS.has(row.action),
+    }))
+    : [];
 
   return (
     <Dialog
@@ -138,6 +195,80 @@ export function SpawnDialog({ isOpen, onOpenChange, projects }: SpawnDialogProps
             isDisabled={!projectId || tasksLoading}
             description={tasksLoading ? t('agents.spawn.tasks_loading') : undefined}
           />
+          {role ? (
+            <Card padding={3}>
+              <VStack gap={2}>
+                <HStack justify="between" align="center" gap={2}>
+                  <Text type="label" weight="semibold">{t('agents.spawn.perms.title')}</Text>
+                  {roleInfo ? (
+                    <Badge
+                      variant="neutral"
+                      label={t('agents.perms.tools_count', { n: roleInfo.summary.tool_count })}
+                    />
+                  ) : null}
+                </HStack>
+                {permissionsLoading && !roleInfo ? (
+                  <Text size="sm" color="secondary">{t('agents.spawn.perms.loading')}</Text>
+                ) : null}
+                {!permissionsLoading && !roleInfo ? (
+                  <Text size="sm" color="secondary">{t('agents.spawn.perms.unavailable')}</Text>
+                ) : null}
+                {roleInfo ? (
+                  <>
+                    <Text size="sm" color="secondary">
+                      {t('agents.perms.role_summary', {
+                        auto: roleInfo.summary.auto_allow,
+                        approval: roleInfo.summary.needs_approval,
+                      })}
+                    </Text>
+                    {actionRowsForRole.length ? (
+                      <VStack gap={1}>
+                        {actionRowsForRole.map((row) => (
+                          <HStack key={row.action} justify="between" align="center" gap={2}>
+                            <Text size="sm">{actionLabel(row.action)}</Text>
+                            <Badge
+                              variant={row.refused ? 'error' : outcomeVariant(row.outcome)}
+                              label={row.refused
+                                ? t('agents.spawn.perms.readonly.refused')
+                                : outcomeLabel(row.outcome)}
+                            />
+                          </HStack>
+                        ))}
+                      </VStack>
+                    ) : null}
+                    {roleInfo.summary.unsupported > 0 ? (
+                      <Text size="xsm" color="secondary">
+                        {t('agents.perms.unsupported')}
+                      </Text>
+                    ) : null}
+                    {!projectId ? (
+                      <Text size="xsm" color="secondary">{t('agents.spawn.perms.project_hint')}</Text>
+                    ) : null}
+                    {projectId && permissionsLoading && !projectInfo ? (
+                      <Text size="xsm" color="secondary">{t('agents.spawn.perms.project_loading')}</Text>
+                    ) : null}
+                    {projectId && !permissionsLoading && !projectInfo ? (
+                      <Text size="xsm" color="secondary">{t('agents.spawn.perms.unavailable')}</Text>
+                    ) : null}
+                    {projectInfo && projectInfo.read_only ? (
+                      <Banner
+                        status="warning"
+                        container="section"
+                        title={t('agents.spawn.perms.readonly.title')}
+                        description={t('agents.spawn.perms.readonly.text')}
+                      />
+                    ) : null}
+                    {projectInfo && !projectInfo.read_only ? (
+                      <Text size="xsm" color="secondary">{t('agents.spawn.perms.writable')}</Text>
+                    ) : null}
+                  </>
+                ) : null}
+                {permissionsError && roleInfo ? (
+                  <Text size="xsm" color="secondary">{t('agents.spawn.perms.unavailable')}</Text>
+                ) : null}
+              </VStack>
+            </Card>
+          ) : null}
         </VStack>
         <HStack justify="end" gap={2}>
           <Button

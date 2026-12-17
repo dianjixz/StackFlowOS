@@ -174,6 +174,9 @@ export const api = {
   getRules: () => request('/api/rules'),
   createRule: (rule: Json) => request('/api/rules', { method: 'POST', body: rule }),
   deleteRule: (id: string) => request(`/api/rules/${enc(id)}`, { method: 'DELETE' }),
+  /** Read-only permission visibility: roles, defaults, rules, pending work. */
+  getPermissions: ({ projectId = '', agentId = '' }: { projectId?: string; agentId?: string } = {}) =>
+    request('/api/permissions' + qs({ project_id: projectId, agent_id: agentId })),
 
   /* ---- autonomy loop ---- */
   getAutonomy: () => request('/api/autonomy/status'),

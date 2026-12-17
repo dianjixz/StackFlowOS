@@ -123,3 +123,71 @@ export interface HealthReport {
   not_ready_reasons?: string[];
   next_actions?: string[];
 }
+
+/* ---- agent permissions (`GET /api/permissions?project_id=...`) ------ */
+
+export interface PermissionCapabilityEntry {
+  name: string;
+  risk: string;
+  description: string;
+  default_outcome: string;
+  auto_allow: boolean;
+  needs_approval: boolean;
+  denied_by_default: boolean;
+  blocked_by_config: boolean;
+  blocked_in_read_only: boolean;
+  tools: string[];
+  allow_rules: number;
+  deny_rules: number;
+}
+
+export interface PermissionRuleRow {
+  id: string;
+  effect: string;
+  capability: string;
+  principal: string;
+  scope: Record<string, unknown>;
+  risk_max: string;
+  note: string;
+  source: string;
+  created_by: string;
+  created_at: number;
+  expires_at?: number | null;
+  uses_left?: number | null;
+  active: boolean;
+  applies_to_project: boolean;
+  applies_to_agent: boolean;
+  relevant: boolean;
+}
+
+export interface ProjectPermissions {
+  schema: string;
+  defaults: { low: string; medium: string; high: string };
+  security: {
+    auto_allow_low?: boolean;
+    allow_shell?: boolean;
+    sandbox?: string;
+    medium_default?: string;
+    high_default?: string;
+  };
+  capabilities: PermissionCapabilityEntry[];
+  unregistered_capabilities: Array<{ capability: string; tools: string[]; roles: string[] }>;
+  rules: PermissionRuleRow[];
+  project: {
+    id: string;
+    workspace_mode: string;
+    external: boolean;
+    writable: boolean;
+    read_only: boolean;
+    read_only_reason: string | null;
+    workspace_exists: boolean;
+    workspace_writable: boolean;
+    blocked_tools: string[];
+    rules: PermissionRuleRow[];
+    allow_rules: PermissionRuleRow[];
+    deny_rules: PermissionRuleRow[];
+    rule_counts: { allow: number; deny: number; total: number };
+    pending_count: number;
+  } | null;
+  pending_count: number;
+}

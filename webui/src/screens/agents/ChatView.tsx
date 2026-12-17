@@ -75,7 +75,9 @@ import {
   statusDotVariant,
   toolCallItems,
 } from './common';
+import { PermissionsCard } from './PermissionsCard';
 import { useAgentChat } from './useAgentChat';
+import { useAgentPermissions } from './useAgentPermissions';
 import type { AgentTask } from './types';
 
 const ACTIVE_STATUSES: ReadonlySet<string> = new Set(['spawning', 'idle', 'working', 'waiting']);
@@ -438,6 +440,9 @@ export function AgentChatScreen({ agentId }: { agentId: string }): ReactNode {
   const canWrite = useCanWrite();
   const sse = useStore(selSse);
   const chat = useAgentChat(agentId);
+  // Separate, non-blocking fetch: permission context must never delay or
+  // break the conversation thread.
+  const permissions = useAgentPermissions(agentId);
   const [composerValue, setComposerValue] = useState('');
   const [sending, setSending] = useState(false);
   const [clearOpen, setClearOpen] = useState(false);
@@ -558,7 +563,10 @@ export function AgentChatScreen({ agentId }: { agentId: string }): ReactNode {
             size="sm"
             isLoading={chat.refreshing}
             icon={<ArrowPathIcon width={18} height={18} />}
-            onClick={() => { void chat.reload(); }}
+            onClick={() => {
+              void chat.reload();
+              void permissions.reload();
+            }}
           />
           {canWrite ? (
             <Button
@@ -610,6 +618,15 @@ export function AgentChatScreen({ agentId }: { agentId: string }): ReactNode {
   const aside = (
     <VStack gap={3}>
       <ProjectCard project={project} />
+      <PermissionsCard
+        permissions={permissions.permissions}
+        loading={permissions.loading}
+        error={permissions.error}
+        pending={chat.pendingApprovals.length}
+        projectId={project?.id || agent?.project_id || ''}
+        onNavigateApprovals={() => navigate('approvals')}
+        onNavigateSettings={() => navigate('settings')}
+      />
       <TaskCard agent={agent} tasks={chat.tasks} />
       <ApprovalsCard pending={chat.pendingApprovals.length} />
       <ActivityCard activity={chat.activity} />
