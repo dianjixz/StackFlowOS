@@ -291,6 +291,7 @@ class WebAPI:
 
         r("GET", r"/api/chat", self.chat_history)
         r("POST", r"/api/chat", self.chat_send)
+        r("POST", r"/api/chat/cancel", self.chat_cancel)
 
         r("GET", r"/api/projects", self.projects_list)
         r("POST", r"/api/projects", self.projects_create)
@@ -395,7 +396,9 @@ class WebAPI:
 
     async def chat_history(self, match, query, body):
         limit = _int_query(query, "limit", 100, 1, 200)
-        return _ok({"messages": self.app.chat.history(limit)})
+        busy = getattr(self.app.chat, "busy", None)
+        return _ok({"messages": self.app.chat.history(limit),
+                    "busy": bool(busy()) if callable(busy) else False})
 
     async def chat_send(self, match, query, body):
         text = str(body.get("text") or "").strip()
@@ -403,6 +406,9 @@ class WebAPI:
             raise BadRequest("text required")
         message = await self.app.chat.send_user(text)
         return _ok({"message_id": message["id"], "message": message}, 202)
+
+    async def chat_cancel(self, match, query, body):
+        return _ok({"canceled": await self.app.chat.cancel()})
 
     async def projects_list(self, match, query, body):
         return _ok({"projects": [self.app.project_card(p.id)

@@ -132,6 +132,7 @@ export const api = {
   /* ---- chat ---- */
   getChat: (limit = 100) => request('/api/chat' + qs({ limit })),
   sendChat: (text: string) => request('/api/chat', { method: 'POST', body: { text } }),
+  cancelChat: () => request('/api/chat/cancel', { method: 'POST', body: {} }),
 
   /* ---- projects & tasks ---- */
   getProjects: () => request('/api/projects'),

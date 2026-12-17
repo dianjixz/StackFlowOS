@@ -29,6 +29,7 @@ import { EmptyState } from '@astryxdesign/core/EmptyState';
 import { Spinner } from '@astryxdesign/core/Spinner';
 import { ProgressBar } from '@astryxdesign/core/ProgressBar';
 import { Markdown } from '@astryxdesign/core/Markdown';
+import { useMediaQuery } from '@astryxdesign/core/hooks';
 import { MetadataList, MetadataListItem } from '@astryxdesign/core/MetadataList';
 import { List, ListItem } from '@astryxdesign/core/List';
 import {
@@ -438,6 +439,10 @@ function MetaCard({
 
 export function AgentChatScreen({ agentId }: { agentId: string }): ReactNode {
   const canWrite = useCanWrite();
+  // Below this the 260px nav + 340px context panel would squeeze the chat to
+  // ~300px (the composer was visibly cut off at 900px); mirror the main chat
+  // and drop the context panel instead.
+  const isWide = useMediaQuery('(min-width: 1180px)');
   const sse = useStore(selSse);
   const chat = useAgentChat(agentId);
   // Separate, non-blocking fetch: permission context must never delay or
@@ -462,7 +467,12 @@ export function AgentChatScreen({ agentId }: { agentId: string }): ReactNode {
 
   const submit = async (raw: string): Promise<void> => {
     const text = raw.trim();
-    if (!text || chat.busy || sending) return;
+    if (!text || chat.busy || sending) {
+      // ChatComposer clears its controlled value right after onSubmit; put the
+      // text back so Enter pressed during a reply is not silently lost.
+      if (text) window.setTimeout(() => setComposerValue(text), 0);
+      return;
+    }
     setSending(true);
     const ok = await chat.send(text);
     setSending(false);
@@ -640,11 +650,11 @@ export function AgentChatScreen({ agentId }: { agentId: string }): ReactNode {
         height="fill"
         header={header}
         content={<LayoutContent padding={0} isScrollable={false}>{content}</LayoutContent>}
-        end={(
+        end={isWide ? (
           <LayoutPanel width={340} hasDivider isScrollable padding={3} label={t('agents.aside.label')}>
             {aside}
           </LayoutPanel>
-        )}
+        ) : undefined}
       />
       <AlertDialog
         isOpen={clearOpen}

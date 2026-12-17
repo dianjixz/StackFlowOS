@@ -50,3 +50,31 @@ body {
   font-family: var(--font-family-code);
   font-size: var(--font-size-xs);
 }
+
+/* Thinking collapsible trigger: label + count never wrap or shrink; the
+   first-line preview takes the remaining width and ellipsizes.  Before this,
+   a long reasoning preview squeezed "思考过程" into a 2-line vertical stack
+   and pushed the disclosure chevron around. */
+.sfo-thinking-trigger {
+  width: 100%;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+.sfo-thinking-label {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+}
+.sfo-thinking-preview {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+}
+.sfo-thinking-preview .astryx-text {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

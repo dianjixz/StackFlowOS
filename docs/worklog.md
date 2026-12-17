@@ -698,3 +698,46 @@
   单测+全量回归+静态核对为口径，真实带 tool 的 LLM chat 请求未在线上发起）；② t-20 的 codex
   本机不可用，lead 已改验收为 E1–E5 覆盖核对；③ autonomy 对 t-23 的 retry budget 已耗尽（5 次），
   由人工/lead 重置后才会再派；④ 旧 agent 历史记录（blocked/dead）保留，不占活跃槽位。
+
+### 14:00–14:35 网页“会话”体验复验与修复：思考展示 / 输入框 / 卡顿
+
+用户反馈会话仍有 3 类问题：思考内容展示混乱、输入框错位和不完善、工作时卡死无响应。
+用 Playwright 在隔离 hub（复制线上 200 条对话/80 条快照，真实 LLM）逐项复现并修复：
+
+1. **思考内容展示混乱**
+   - 长 reasoning 的折叠行里预览文字抢占宽度，把“思考过程”挤成竖排两行、字数挤成
+     “（6477 字，”+“点开看）”（实测标签宽 34px、高 29px）；展开后提示仍写“点开看”。
+   - 流式时先渲染工具卡再渲染思考块，落盘后 MessageView 却是思考→工具→正文，整块位置跳变。
+   - pi 屏把思考塞进正文气泡里（`maxLines={6}` 截断、与答案紧贴），也难区分。
+   - 修：`.sfo-thinking-trigger/.sfo-thinking-label/.sfo-thinking-preview` 固定标签不换行不收缩、
+     预览 `flex:1; min-width:0` 省略号；展开态提示改“（N 字，收起）”；MessageView/StreamView/pi
+     统一“思考→工具→答案”；pi 换用同一折叠思考块（`PiThinking`，`pi.thinking.chars*`）。
+2. **输入框错位与不完善**
+   - Agent 对话与 pi 屏在 <1180px 时仍保留 340px 右侧面板，900px 下会话列只剩 300px、输入框
+     276px（实测），文字被压扁；主对话早已隐藏 WorkPanel，其余两屏没有。
+   - 主对话缺“停止”按钮：`ChatComposer` 没传 `onStop/isStopShown`；忙时仍可再次发送，
+     后端也无单轮限制——二次发送会开第二个 `_reply`，两路 delta 混进同一个流气泡；
+     忙时按 Enter 还会清空刚输入的文字。
+   - 修：Agent/pi 与主对话统一 `useMediaQuery('(min-width: 1180px)')`，窄屏隐藏右栏
+     （900px 下输入框恢复 616px，1280/1024/900/760/390 全宽度实测无横向溢出）；
+     `ChatService.busy()/cancel()` + `POST /api/chat/cancel` + `GET /api/chat` 返回 busy；
+     主对话加停止按钮、忙时占位提示、单轮 409 防重入、重新加载后续接 busy、忙时 Enter
+     保留草稿；Agent 对话同样保留草稿。取消时 `_reply` 落盘“部分正文+（已停止本轮回复）”
+     并保留工具/思考 meta，app 关停时不写这条（`_closed` 保护）。
+3. **卡死/无响应**
+   - 主对话每条消息的 `MessageView` 未 memo，每个 70ms 流式 flush 会重渲染全部 80 条历史
+     （含 6000–8000 字思考、60–70 个工具卡）的 Markdown；同时每个 `chat.delta` 还重建/排序
+     300 条 events 数组并触发 WorkPanel 重渲染。
+   - 首屏一次挂载 80 条消息（19,303 DOM 节点）：长任务 371ms、最大帧间隔 383ms。
+   - 修：`MessageView` 改 `memo`；`chat.delta/chat.typing` 不再写入 `events`（只推进 lastSeq，
+     流/typing 直接入 store，pi/agent 事件路径不受影响）；历史按 30 条窗口渲染，顶部“显示更早”
+     + 滚到顶自动加载。
+   - 实测（同一隔离数据、真实 LLM 多工具回合）：流式期间长任务 **0**、最大帧间隔 **17ms**
+     （修复前 207ms / 200ms）；首屏 30 条、9,295 DOM 节点，长任务 172+210ms、最大帧间隔 200ms
+     （修复前 371ms / 383ms）。窗口首屏 30 条，点击“显示更早”/滚顶可加载全部 80 条。
+   - 忙时输入保留：忙时输入并 Enter 后文章数不变、输入框文字保留；点停止后流清空、
+     落盘“（已停止本轮回复）”，随后可继续发送；流式中刷新页面仍显示停止按钮（busy 从
+     GET /api/chat 恢复）并可停止。
+4. **测试**：`tests/test_chat_cancel.py`（3 例：忙时 409、取消保留部分答案并可继续、关停不写停止消息）、
+   `tests/test_web.py` 增 busy/cancel 路由契约、`tests/test_front_chat_ui.py`（思考布局/顺序/
+   memo/事件流/停止/响应式/窗口/草稿保留/pi 折叠思考）。相关 86 例通过；全量见下。

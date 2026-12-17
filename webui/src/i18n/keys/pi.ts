@@ -41,6 +41,8 @@ export const zh = {
   'pi.new_session.busy': 'pi 正在运行本轮：先「停止本轮」再新建会话',
 
   'pi.thinking': '思考',
+  'pi.thinking.chars': '（{n} 字，点开看）',
+  'pi.thinking.chars_open': '（{n} 字，收起）',
   'pi.tool.running': '执行中',
   'pi.tool.done': '完成',
   'pi.tool.error': '失败',
@@ -113,6 +115,8 @@ export const en = {
   'pi.new_session.busy': 'pi is running this turn: abort the run before starting a new session',
 
   'pi.thinking': 'Thinking',
+  'pi.thinking.chars': '({n} chars, click to expand)',
+  'pi.thinking.chars_open': '({n} chars, click to collapse)',
   'pi.tool.running': 'Running',
   'pi.tool.done': 'Done',
   'pi.tool.error': 'Failed',

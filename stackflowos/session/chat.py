@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..errors import SfoError
+from ..errors import Conflict, SfoError
 from ..kernel import Context
 from ..units.control import ONLINE_STATES, PROBLEM_STATES
 from ..util.jsonio import read_json, write_json
@@ -295,6 +295,12 @@ class ChatService:
             raise SfoError("empty message", code="BAD_REQUEST")
         if len(text) > 8000:
             text = text[:8000]
+        if self.busy():
+            # One turn at a time, like the Agent conversation: a second send
+            # used to start a second reply task whose deltas interleaved with
+            # the first on screen (and raced over the same tools).  The UI also
+            # offers a stop button; a second tab gets a clear 409 here.
+            raise Conflict("系统助手正在回复上一条消息；请等待或先停止本轮。")
         msg = ChatMessage(id=_mid(), role="user", text=text, ts=_now_ms(),
                           meta={"from": from_})
         await self._append(msg)
@@ -302,6 +308,25 @@ class ChatService:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return msg.to_dict()
+
+    def busy(self) -> bool:
+        """True while a reply turn is in flight."""
+        return any(not task.done() for task in self._tasks)
+
+    async def cancel(self) -> bool:
+        """Stop the running reply (if any).  Returns True when one was cancelled.
+
+        ``_reply`` persists the partial answer (or a short stopped note) as an
+        assistant message before re-raising, so the transcript never ends on a
+        dangling user turn and the UI's stop button clears the stream.
+        """
+        tasks = [task for task in list(self._tasks) if not task.done()]
+        if not tasks:
+            return False
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        return True
 
     # -- reply pipeline ---------------------------------------------------
     async def _reply(self, user_msg: ChatMessage) -> None:
@@ -312,6 +337,7 @@ class ChatService:
         await self._emit_delta(reply_id, "", role="assistant", typing=True)
         streamed: list[str] = []
         thinking: list[str] = []
+        persisted = False
 
         async def on_delta(delta: dict) -> None:
             if self._closed:
@@ -331,41 +357,67 @@ class ChatService:
             streamed.append(chunk)
             await self._emit_delta(reply_id, chunk, role="assistant")
 
-        await self._maybe_compact()
         try:
-            answer = await self._compose(user_msg.text, on_delta=on_delta)
-        except SfoError as exc:
-            answer = f"这个操作没做成：{exc.message}"
-        except Exception as exc:  # never let the chat die
-            self.log.exception("assistant reply failed")
-            answer = f"我这边出了点问题：{exc}"
-        if not answer:
-            answer = "我在。"
-        streamed_text = "".join(streamed)
-        if streamed_text and answer.startswith(streamed_text):
-            remaining = answer[len(streamed_text):]
-            if remaining:
-                await self._stream(remaining, reply_id)
-        elif streamed_text and streamed_text.endswith(answer):
-            # A tool step streamed its preamble before the final answer: the
-            # bubble already ends with ``answer``, replaying it would double it.
-            # (Persist anyway — returning here used to drop the reply from the
-            # transcript, so a refresh made it look "lost".)
-            pass
-        else:
-            await self._stream(answer, reply_id)
-        meta: dict = {}
-        if self._turn_steps:
-            meta["tools"] = list(self._turn_steps)
-        reasoning_text = "".join(thinking).strip()
-        if reasoning_text:
-            # Keep it with the message so a refresh still shows what the model
-            # thought (collapsed, secondary style) instead of losing it.
-            meta["reasoning"] = _clip(reasoning_text, 8000)
-        await self._append(ChatMessage(
-            id=reply_id, role="assistant", text=answer, ts=_now_ms(),
-            agent_id="agent-assistant", meta=meta,
-        ))
+            await self._maybe_compact()
+            try:
+                answer = await self._compose(user_msg.text, on_delta=on_delta)
+            except SfoError as exc:
+                answer = f"这个操作没做成：{exc.message}"
+            except Exception as exc:  # never let the chat die
+                self.log.exception("assistant reply failed")
+                answer = f"我这边出了点问题：{exc}"
+            if not answer:
+                answer = "我在。"
+            streamed_text = "".join(streamed)
+            if streamed_text and answer.startswith(streamed_text):
+                remaining = answer[len(streamed_text):]
+                if remaining:
+                    await self._stream(remaining, reply_id)
+            elif streamed_text and streamed_text.endswith(answer):
+                # A tool step streamed its preamble before the final answer: the
+                # bubble already ends with ``answer``, replaying it would double
+                # it.  (Persist anyway — returning here used to drop the reply
+                # from the transcript, so a refresh made it look "lost".)
+                pass
+            else:
+                await self._stream(answer, reply_id)
+            meta: dict = {}
+            if self._turn_steps:
+                meta["tools"] = list(self._turn_steps)
+            reasoning_text = "".join(thinking).strip()
+            if reasoning_text:
+                # Keep it with the message so a refresh still shows what the
+                # model thought (collapsed, secondary style) instead of losing
+                # it.
+                meta["reasoning"] = _clip(reasoning_text, 8000)
+            await self._append(ChatMessage(
+                id=reply_id, role="assistant", text=answer, ts=_now_ms(),
+                agent_id="agent-assistant", meta=meta,
+            ))
+            persisted = True
+        except asyncio.CancelledError:
+            # The operator pressed Stop (or closed the console).  During app
+            # shutdown ``_closed`` is set and the history must not change; a
+            # user cancel keeps the partial answer and closes the turn with a
+            # visible note so a refresh does not look like a lost reply.
+            if not self._closed and not persisted:
+                partial = "".join(streamed).rstrip()
+                note = (f"{partial}\n\n（已停止本轮回复）" if partial
+                        else "（已停止本轮回复）")
+                meta: dict = {}
+                if self._turn_steps:
+                    meta["tools"] = list(self._turn_steps)
+                reasoning_text = "".join(thinking).strip()
+                if reasoning_text:
+                    meta["reasoning"] = _clip(reasoning_text, 8000)
+                try:
+                    await self._append(ChatMessage(
+                        id=reply_id, role="assistant", text=note, ts=_now_ms(),
+                        agent_id="agent-assistant", meta=meta,
+                    ))
+                except Exception:
+                    self.log.exception("could not persist stopped reply")
+            raise
 
     async def _stream(self, text: str, message_id: str) -> None:
         # Chunked deltas give the UI a streaming feel without requiring the

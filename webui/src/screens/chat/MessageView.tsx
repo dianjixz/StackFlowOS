@@ -1,9 +1,13 @@
 /**
  * MessageView.tsx — one conversation turn, rendered with the Astryx chat
  * primitives (bubble, metadata, tool-call cards, markdown body).
+ *
+ * Rows are memoized: a stream delta updates only StreamView, never the whole
+ * transcript (older turns carry long Markdown and dozens of tool cards, so
+ * re-rendering them at token rate was the "web freezes while replying" bug).
  */
 
-import type { ReactNode } from 'react';
+import { memo, useState, type ReactNode } from 'react';
 import {
   ChatMessage,
   ChatMessageBubble,
@@ -30,6 +34,7 @@ function toolStatus(value: unknown): 'complete' | 'running' | 'error' | undefine
 /** Collapsed, secondary rendering of the model's reasoning. */
 function ThinkingBlock({ text, isLive }: { text: string; isLive?: boolean }): ReactNode {
   const thinking = String(text || '').trim();
+  const [isOpen, setIsOpen] = useState(false);
   if (!thinking) return null;
   // The reasoning is prose: keep the author's paragraph breaks and scroll it
   // inside a bounded box instead of clamping the tail away.
@@ -37,17 +42,28 @@ function ThinkingBlock({ text, isLive }: { text: string; isLive?: boolean }): Re
   return (
     <Collapsible
       trigger={(
-        <HStack gap={1.5} align="center">
-          <Text size="xsm" color="secondary">
-            {isLive ? t('chat.thinking.live') : t('chat.thinking.title')}
-          </Text>
-          <Text size="xsm" color="secondary">{t('chat.thinking.chars', { n: thinking.length })}</Text>
-          {preview ? (
-            <Text size="xsm" color="secondary" maxLines={1}>{preview}</Text>
+        <HStack gap={1.5} align="center" className="sfo-thinking-trigger">
+          <span className="sfo-thinking-label">
+            <Text size="xsm" color="secondary">
+              {isLive ? t('chat.thinking.live') : t('chat.thinking.title')}
+            </Text>
+          </span>
+          <span className="sfo-thinking-label">
+            <Text size="xsm" color="secondary">
+              {t(isOpen ? 'chat.thinking.chars_open' : 'chat.thinking.chars', { n: thinking.length })}
+            </Text>
+          </span>
+          {!isOpen && preview ? (
+            // The preview shrinks and ellipsizes in the leftover row width; it
+            // must never squeeze the labels into a vertical stack.
+            <span className="sfo-thinking-preview">
+              <Text size="xsm" color="secondary" maxLines={1}>{preview}</Text>
+            </span>
           ) : null}
         </HStack>
       )}
       defaultIsOpen={false}
+      onOpenChange={(next) => setIsOpen(Boolean(next))}
     >
       <div className="sfo-thinking">{thinking}</div>
     </Collapsible>
@@ -67,7 +83,7 @@ function ToolCards({ calls }: { calls: ToolCall[] }): ReactNode {
   );
 }
 
-export function MessageView({ message }: { message: ChatMessageData }): ReactNode {
+export const MessageView = memo(function MessageView({ message }: { message: ChatMessageData }): ReactNode {
   const isUser = message.role === 'user';
   const tools = Array.isArray(message.meta?.tools) ? (message.meta.tools as ToolCall[]) : [];
   const reasoning = String((message.meta as Record<string, unknown> | undefined)?.reasoning || '');
@@ -95,7 +111,7 @@ export function MessageView({ message }: { message: ChatMessageData }): ReactNod
       </ChatMessageBubble>
     </ChatMessage>
   );
-}
+});
 
 /** The ephemeral assistant draft while tokens are still arriving. */
 export function StreamView({ text, steps, reasoning }:
@@ -107,8 +123,11 @@ export function StreamView({ text, steps, reasoning }:
       sender="assistant"
       avatar={<Avatar name={t('chat.assistant')} size="sm" />}
     >
-      {live.length ? <ToolCards calls={live} /> : null}
+      {/* Same order as the final MessageView: thinking, then tool cards, then
+          the answer.  Rendering tool cards first while streaming made the
+          block jump to the other side once the turn was persisted. */}
       <ThinkingBlock text={thinking} isLive />
+      {live.length ? <ToolCards calls={live} /> : null}
       <ChatMessageBubble
         variant="ghost"
         metadata={<ChatMessageMetadata footer={t('chat.stream.live')} />}

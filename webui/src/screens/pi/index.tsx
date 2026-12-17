@@ -27,6 +27,8 @@ import { StatusDot } from '@astryxdesign/core/StatusDot';
 import { Spinner } from '@astryxdesign/core/Spinner';
 import { Markdown } from '@astryxdesign/core/Markdown';
 import { Selector } from '@astryxdesign/core/Selector';
+import { useMediaQuery } from '@astryxdesign/core/hooks';
+import { Collapsible } from '@astryxdesign/core/Collapsible';
 import { MetadataList, MetadataListItem } from '@astryxdesign/core/MetadataList';
 import { Avatar } from '@astryxdesign/core/Avatar';
 import { Timestamp } from '@astryxdesign/core/Timestamp';
@@ -65,6 +67,39 @@ const selProjects = (s: SfoState): Project[] => s.projects;
 /* messages                                                            */
 /* ------------------------------------------------------------------ */
 
+/** pi's thinking is a side channel: collapsed, secondary, never the answer. */
+function PiThinking({ text }: { text: string }): ReactNode {
+  const thinking = String(text || '').trim();
+  const [isOpen, setIsOpen] = useState(false);
+  if (!thinking) return null;
+  const preview = thinking.split('\n').find((line) => line.trim()) || '';
+  return (
+    <Collapsible
+      trigger={(
+        <HStack gap={1.5} align="center" className="sfo-thinking-trigger">
+          <span className="sfo-thinking-label">
+            <Text size="xsm" color="secondary">{t('pi.thinking')}</Text>
+          </span>
+          <span className="sfo-thinking-label">
+            <Text size="xsm" color="secondary">
+              {t(isOpen ? 'pi.thinking.chars_open' : 'pi.thinking.chars', { n: thinking.length })}
+            </Text>
+          </span>
+          {!isOpen && preview ? (
+            <span className="sfo-thinking-preview">
+              <Text size="xsm" color="secondary" maxLines={1}>{preview}</Text>
+            </span>
+          ) : null}
+        </HStack>
+      )}
+      defaultIsOpen={false}
+      onOpenChange={(next) => setIsOpen(Boolean(next))}
+    >
+      <div className="sfo-thinking">{thinking}</div>
+    </Collapsible>
+  );
+}
+
 const MessageRow = memo(function MessageRow({ message }: { message: PiMessage }): ReactNode {
   if (message.role === 'system') {
     return <ChatSystemMessage key={message.id}>{clip(message.text, 400)}</ChatSystemMessage>;
@@ -76,6 +111,7 @@ const MessageRow = memo(function MessageRow({ message }: { message: PiMessage })
       sender={isUser ? 'user' : 'assistant'}
       avatar={<Avatar name={isUser ? t('chat.me') : t('pi.title')} size="sm" />}
     >
+      {!isUser ? <PiThinking text={message.thinking} /> : null}
       {!isUser ? <ToolGroup tools={message.tools} /> : null}
       <ChatMessageBubble
         variant={isUser ? 'filled' : 'ghost'}
@@ -85,12 +121,6 @@ const MessageRow = memo(function MessageRow({ message }: { message: PiMessage })
           />
         )}
       >
-        {message.thinking ? (
-          <VStack gap={0.5}>
-            <Text type="label" size="xsm" color="secondary">{t('pi.thinking')}</Text>
-            <Text size="sm" color="secondary" maxLines={6}>{message.thinking}</Text>
-          </VStack>
-        ) : null}
         {message.text
           ? <Markdown density="compact">{message.text}</Markdown>
           : <Text size="sm" color="secondary">{t('pi.tool.empty')}</Text>}
@@ -241,6 +271,9 @@ function PiProjectMissing({ projectId }: { projectId: string }): ReactNode {
 
 function PiSessionLive({ projectId, project }: { projectId: string; project: Project }): ReactNode {
   const canWrite = useCanWrite();
+  // Same responsive rule as the main/Agent chat: below 1180px the 340px
+  // context panel squeezed the conversation and composer into ~300px.
+  const isWide = useMediaQuery('(min-width: 1180px)');
   const pi = usePiSession(projectId);
   const [composerValue, setComposerValue] = useState('');
 
@@ -444,19 +477,12 @@ function PiSessionLive({ projectId, project }: { projectId: string; project: Pro
             sender="assistant"
             avatar={<Avatar name={t('pi.title')} size="sm" />}
           >
+            <PiThinking text={pi.draft.thinking} />
             <ToolGroup tools={pi.draft.tools} />
             <ChatMessageBubble
               variant="ghost"
               metadata={<ChatMessageMetadata footer={t('chat.stream.live')} />}
             >
-              {pi.draft.thinking
-                ? (
-                  <VStack gap={0.5}>
-                    <Text type="label" size="xsm" color="secondary">{t('pi.thinking')}</Text>
-                    <Text size="sm" color="secondary" maxLines={6}>{pi.draft.thinking}</Text>
-                  </VStack>
-                )
-                : null}
               {pi.draft.text
                 ? <Markdown density="compact">{clip(pi.draft.text, 24000)}</Markdown>
                 : <Text size="sm" color="secondary">{t('chat.typing')}…</Text>}
@@ -527,11 +553,11 @@ function PiSessionLive({ projectId, project }: { projectId: string; project: Pro
           </VStack>
         </LayoutContent>
       )}
-      end={(
+      end={isWide ? (
         <LayoutPanel width={340} hasDivider isScrollable padding={3} label={t('pi.aside.session')}>
           {aside}
         </LayoutPanel>
-      )}
+      ) : undefined}
     />
   );
 }

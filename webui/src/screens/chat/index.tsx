@@ -6,7 +6,7 @@
  * panel is a set of cards and lists that link into the full screens.
  */
 
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import {
   HStack,
   Layout,
@@ -42,6 +42,8 @@ import { MessageView, StreamView, TypingView } from './MessageView';
 import { WorkPanel } from './WorkPanel';
 
 const SUGGESTION_KEYS = ['snake', 'progress', 'approvals', 'about'] as const;
+/** Messages rendered on first paint; older turns load on demand. */
+const MESSAGE_WINDOW = 30;
 
 const selMessages = (s: SfoState): ChatMessage[] => s.chat;
 const selStream = (s: SfoState): SfoState['stream'] => s.stream;
@@ -70,6 +72,34 @@ export default function ChatScreen(_props: ScreenProps): ReactNode {
   const isWide = useMediaQuery('(min-width: 1180px)');
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
+  // Local turn state: set when a send starts, cleared when the reply lands.
+  // `serverBusy` covers a page reload in the middle of a turn (the snapshot
+  // ends on the user message, so there is no stream to infer it from).
+  const [pendingSince, setPendingSince] = useState<number | null>(null);
+  const [serverBusy, setServerBusy] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(MESSAGE_WINDOW);
+
+  const busy = sending || pendingSince !== null || stream.active || typing || serverBusy;
+  const olderCount = Math.max(0, messages.length - visibleCount);
+  const visibleMessages = olderCount > 0 ? messages.slice(-visibleCount) : messages;
+  const loadOlder = (): void => {
+    setVisibleCount((count) => Math.min(messages.length, count + MESSAGE_WINDOW));
+  };
+
+  useEffect(() => {
+    let alive = true;
+    api.getChat(1)
+      .then((data) => { if (alive) setServerBusy(Boolean((data as { busy?: boolean }).busy)); })
+      .catch(() => { /* the stream itself is the primary liveness source */ });
+    return () => { alive = false; };
+  }, [sse]);
+
+  useEffect(() => {
+    const last = messages[messages.length - 1];
+    if (!last || last.role !== 'assistant') return;
+    if (pendingSince !== null && Number(last.ts) >= pendingSince) setPendingSince(null);
+    setServerBusy(false);
+  }, [messages, pendingSince]);
 
   const provider = String(config?.llm?.provider || '');
   const model = String(config?.llm?.model || 'OpenAI');
@@ -82,24 +112,44 @@ export default function ChatScreen(_props: ScreenProps): ReactNode {
 
   async function send(text: string): Promise<void> {
     const value = String(text || '').trim();
-    if (!value || sending) return;
+    if (!value || busy) return;
+    const since = Date.now();
     setSending(true);
+    setPendingSince(since);
+    setServerBusy(true);
     setDraft('');
     clearChatSteps();
     const tempId = `tmp-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`;
-    addLocalChat({ id: tempId, role: 'user', text: value, ts: Date.now() });
+    addLocalChat({ id: tempId, role: 'user', text: value, ts: since });
     try {
       const data = await api.sendChat(value) as { message?: ChatMessage; message_id?: string };
       removeChatMessage(tempId);
-      if (data && data.message) addLocalChat(data.message);
+      if (data && data.message) {
+        addLocalChat(data.message);
+        setPendingSince(Number(data.message.ts) || since);
+      }
       else if (data && data.message_id) {
-        addLocalChat({ id: data.message_id, role: 'user', text: value, ts: Date.now() });
+        addLocalChat({ id: data.message_id, role: 'user', text: value, ts: since });
       }
     } catch (error) {
       removeChatMessage(tempId);
+      setPendingSince(null);
+      setServerBusy(false);
+      setDraft(value);
       toastError(error);
     } finally {
       setSending(false);
+    }
+  }
+
+  async function stop(): Promise<void> {
+    try {
+      await api.cancelChat();
+    } catch (error) {
+      toastError(error);
+    } finally {
+      setPendingSince(null);
+      setServerBusy(false);
     }
   }
 
@@ -109,10 +159,23 @@ export default function ChatScreen(_props: ScreenProps): ReactNode {
     <ChatComposer
       value={draft}
       onChange={setDraft}
-      onSubmit={(value) => { void send(value); }}
-      placeholder={t('chat.input.placeholder')}
+      onSubmit={(value) => {
+        if (busy) {
+          // ChatComposer clears its controlled value right after onSubmit;
+          // put the text back so an Enter pressed mid-reply is not lost.
+          window.setTimeout(() => setDraft(value), 0);
+          return;
+        }
+        void send(value);
+      }}
+      onStop={() => { void stop(); }}
+      isStopShown={busy}
+      placeholder={busy ? t('chat.placeholder_busy') : t('chat.input.placeholder')}
       input={<ChatComposerInput />}
       isDisabled={sending}
+      status={sse === 'reconnecting'
+        ? { type: 'warning', message: t('chat.sub.reconnecting') }
+        : undefined}
       footerActions={<Text size="xsm" color="secondary">{t('chat.hint')}</Text>}
     />
   );
@@ -163,8 +226,21 @@ export default function ChatScreen(_props: ScreenProps): ReactNode {
               composer={composer}
               emptyState={emptyState}
             >
-              <ChatMessageList>
-                {messages.map((message) => <MessageView key={message.id} message={message} />)}
+              <ChatMessageList
+                isStreaming={busy}
+                scrollToTopAction={olderCount > 0 ? async () => { loadOlder(); } : undefined}
+              >
+                {olderCount > 0 ? (
+                  <HStack justify="center" paddingBlock={2}>
+                    <Button
+                      label={t('chat.load_older', { n: olderCount })}
+                      variant="secondary"
+                      size="sm"
+                      onClick={loadOlder}
+                    />
+                  </HStack>
+                ) : null}
+                {visibleMessages.map((message) => <MessageView key={message.id} message={message} />)}
                 {stream.active ? (
                   <StreamView
                     text={stream.text}

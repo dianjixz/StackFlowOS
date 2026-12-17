@@ -22,6 +22,8 @@ REPO = default_root()
 class FakeChat:
     def __init__(self):
         self.sent = []
+        self.is_busy = False
+        self.canceled = False
 
     def history(self, limit=100):
         return [{"id": "m1", "role": "assistant", "text": "hello", "ts": 1}]
@@ -29,6 +31,13 @@ class FakeChat:
     async def send_user(self, text, from_="human:operator"):
         self.sent.append(text)
         return {"id": "m2", "role": "user", "text": text, "ts": 2}
+
+    def busy(self):
+        return self.is_busy
+
+    async def cancel(self):
+        self.canceled = True
+        return True
 
 
 class FakeConfig:
@@ -234,6 +243,18 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         status, payload = await self.aget("/api/nope")
         self.assertEqual(status, 404)
         self.assertEqual(payload["error"]["code"], "NOT_FOUND")
+
+    async def test_chat_busy_flag_and_cancel_route(self):
+        status, payload = await self.aget("/api/chat")
+        self.assertEqual(status, 200)
+        self.assertFalse(payload["data"]["busy"])
+        self.app.chat.is_busy = True
+        status, payload = await self.aget("/api/chat")
+        self.assertTrue(payload["data"]["busy"])
+        status, payload = await self.aget("/api/chat/cancel", "POST", {})
+        self.assertEqual(status, 200)
+        self.assertTrue(payload["data"]["canceled"])
+        self.assertTrue(self.app.chat.canceled)
 
     async def test_sse_stream(self):
         reader, writer = await asyncio.open_connection("127.0.0.1", self.server.port)

@@ -552,21 +552,21 @@ export function applyEvent(event: SfoEvent): void {
 
   if (type === 'chat.delta') {
     if (data.typing) {
-      setState({
-        typing: true,
-        events: dedupeEvents([...state.events, event]),
-        lastSeq: seq || state.lastSeq,
-      });
+      // Main-chat token deltas are ephemeral: the transcript reads the stream
+      // slice, and the event ticker/audit screens filter them out.  Appending
+      // each token to `events` rebuilt the 300-row array and re-rendered the
+      // WorkPanel at token rate for no visible gain.
+      setState({ typing: true, lastSeq: seq || state.lastSeq });
       return;
     }
     if (data.delta) {
       queueDelta(String(data.delta),
                  (data.message_id || data.id || null) as string | null,
                  data.role === 'reasoning' ? 'reasoning' : 'text');
-      setState({ events: dedupeEvents([...state.events, event]), lastSeq: seq || state.lastSeq });
+      setState({ lastSeq: seq || state.lastSeq });
       return;
     }
-    setState({ events: dedupeEvents([...state.events, event]), lastSeq: seq || state.lastSeq });
+    setState({ lastSeq: seq || state.lastSeq });
     return;
   }
 
@@ -588,7 +588,6 @@ export function applyEvent(event: SfoEvent): void {
   if (type === 'chat.typing') {
     setState({
       typing: Boolean(data.typing ?? true),
-      events: dedupeEvents([...state.events, event]),
       lastSeq: seq || state.lastSeq,
     });
     return;
