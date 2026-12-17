@@ -84,6 +84,9 @@ class FreezeAndStoreTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.store = read(SRC / "state" / "store.ts")
+        cls.agent_hook = read(AGENTS / "useAgentChat.ts")
+        cls.agent_view = read(AGENTS / "ChatView.tsx")
+        cls.work_panel = read(CHAT / "WorkPanel.tsx")
 
     def test_token_deltas_do_not_rebuild_the_event_ticker(self) -> None:
         block = self.store[self.store.index("if (type === 'chat.delta')"):
@@ -95,6 +98,20 @@ class FreezeAndStoreTests(unittest.TestCase):
                                   self.store.index("setState({ events: dedupeEvents([...state.events, event]), lastSeq: seq || state.lastSeq });\n  if (STRUCTURAL")]
         self.assertNotIn("events:", typing_block)
         self.assertIn("lastSeq: seq || state.lastSeq", typing_block)
+
+    def test_agent_chat_batches_deltas_and_memoizes_rows(self) -> None:
+        self.assertIn("const DELTA_FLUSH_MS = 60;", self.agent_hook)
+        self.assertIn("const MAX_PENDING_EVENTS = 240;", self.agent_hook)
+        self.assertIn("const flushPending = useCallback(", self.agent_hook)
+        self.assertIn("pendingRef.current.push(...related);", self.agent_hook)
+        self.assertIn("data.busy === false", self.agent_hook)
+        self.assertIn("const MessageRow = memo(function MessageRow", self.agent_view)
+
+    def test_work_panel_ignores_delta_events(self) -> None:
+        self.assertIn("const selRecentEvents", self.work_panel)
+        self.assertIn("sameEventList", self.work_panel)
+        self.assertIn("'pi.delta', 'pi.thinking.delta', 'pi.tool.delta'", self.work_panel)
+        self.assertIn("useStore(selRecentEvents, sameEventList)", self.work_panel)
 
 
 class StopAndBusyTests(unittest.TestCase):

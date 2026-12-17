@@ -6,7 +6,7 @@
  * activity and agent metadata).  Streaming lives in `useAgentChat`.
  */
 
-import { useMemo, useState, type ReactNode } from 'react';
+import { memo, useMemo, useState, type ReactNode } from 'react';
 import {
   Layout,
   LayoutContent,
@@ -109,7 +109,7 @@ function roleHint(role: string | undefined): string {
 /* message log                                                        */
 /* ------------------------------------------------------------------ */
 
-function MessageRow({
+const MessageRow = memo(function MessageRow({
   message,
   agent,
   model,
@@ -154,7 +154,7 @@ function MessageRow({
       </ChatMessageBubble>
     </ChatMessage>
   );
-}
+});
 
 function TypingRow({ agent }: { agent: Agent | null }): ReactNode {
   return (

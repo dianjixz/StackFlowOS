@@ -45,6 +45,10 @@ import {
 } from './types';
 
 const POLL_MS = 2500;
+/** Buffer agent deltas into ~16 renders/s; a token-per-render re-rendered the
+ *  whole screen (and every historical MessageRow) while a long turn streamed. */
+const DELTA_FLUSH_MS = 60;
+const MAX_PENDING_EVENTS = 240;
 
 /* stable selectors — never recreate them per render */
 const selEvents = (s: SfoState): SfoEvent[] => s.events;
@@ -205,6 +209,8 @@ export function useAgentChat(agentId: string): AgentChatController {
   const mountedRef = useRef(true);
   const prevBusyRef = useRef(false);
   const prevSseRef = useRef(sse);
+  const pendingRef = useRef<SfoEvent[]>([]);
+  const flushTimerRef = useRef<number | null>(null);
 
   /* ---------------------------------------------------------------- */
   /* authoritative load / reconcile                                    */
@@ -263,18 +269,43 @@ export function useAgentChat(agentId: string): AgentChatController {
     cursorRef.current = getState().lastSeq;
     prevBusyRef.current = false;
     requestRef.current += 1; // invalidate any in-flight request for the old id
+    pendingRef.current = [];
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
     setState({ ...EMPTY });
     setTasks([]);
     void fetchThread('initial');
     return () => {
       mountedRef.current = false;
       requestRef.current += 1;
+      pendingRef.current = [];
+      if (flushTimerRef.current !== null) {
+        window.clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
     };
   }, [fetchThread]);
 
   /* ---------------------------------------------------------------- */
   /* live events                                                       */
   /* ---------------------------------------------------------------- */
+
+  const flushPending = useCallback(() => {
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+    const batch = pendingRef.current;
+    pendingRef.current = [];
+    if (!batch.length) return;
+    setState((prev) => {
+      let next = prev;
+      for (const event of batch) next = reduceEvent(next, event, agentId);
+      return next;
+    });
+  }, [agentId]);
 
   useEffect(() => {
     if (!events.length) return;
@@ -285,13 +316,29 @@ export function useAgentChat(agentId: string): AgentChatController {
     }
     if (!fresh.length) return;
     cursorRef.current = fresh.reduce((max, event) => Math.max(max, Number(event.seq) || 0), cursorRef.current);
-    if (!fresh.some((event) => String(event.type || '').startsWith('agent.chat.'))) return;
-    setState((prev) => {
-      let next = prev;
-      for (const event of fresh) next = reduceEvent(next, event, agentId);
-      return next;
+    const related = fresh.filter((event) => String(event.type || '').startsWith('agent.chat.'));
+    if (!related.length) return;
+    pendingRef.current.push(...related);
+    // The end of a turn must land immediately so the typing bubble clears and
+    // the persisted assistant message replaces the draft with no extra delay.
+    const settled = related.some((event) => {
+      const type = String(event.type || '');
+      const data = (event.data || {}) as Record<string, unknown>;
+      if (type === 'agent.chat.state') return data.busy === false;
+      return type === 'agent.chat.message'
+        && (data.role === 'assistant' || data.role === 'system');
     });
-  }, [events, agentId]);
+    if (settled || pendingRef.current.length >= MAX_PENDING_EVENTS) {
+      flushPending();
+      return;
+    }
+    if (flushTimerRef.current === null) {
+      flushTimerRef.current = window.setTimeout(() => {
+        flushTimerRef.current = null;
+        flushPending();
+      }, DELTA_FLUSH_MS);
+    }
+  }, [events, agentId, flushPending]);
 
   /* reconcile when a turn ends (final message may have arrived while away) */
   useEffect(() => {

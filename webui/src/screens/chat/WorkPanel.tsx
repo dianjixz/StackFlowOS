@@ -38,13 +38,22 @@ import {
 } from '../../ui/format';
 
 const ACTIVE_AGENT_STATUSES = new Set(['working', 'waiting', 'idle', 'spawning']);
-const EPHEMERAL_EVENTS = new Set(['chat.delta', 'chat.typing', 'agent.chat.delta', 'agent.chat.typing']);
+const EPHEMERAL_EVENTS = new Set([
+  'chat.delta', 'chat.typing', 'agent.chat.delta', 'agent.chat.typing',
+  'pi.delta', 'pi.thinking.delta', 'pi.tool.delta',
+]);
 const STATUS_RANK: Record<string, number> = { active: 0, review: 1, degraded: 2, planning: 3, done: 4, archived: 5 };
 
 const selProjects = (s: SfoState): Project[] => s.projects;
 const selAgents = (s: SfoState): Agent[] => s.agents;
-const selEvents = (s: SfoState): SfoEvent[] => s.events;
 const selContext = (s: SfoState): ContextState | null => s.context;
+/** Latest substantive events, newest first; token deltas are hidden. */
+const selRecentEvents = (s: SfoState): SfoEvent[] => s.events
+  .filter((event) => !EPHEMERAL_EVENTS.has(event.type))
+  .slice(-12)
+  .reverse();
+const sameEventList = (a: SfoEvent[], b: SfoEvent[]): boolean =>
+  a.length === b.length && a.every((event, index) => event === b[index]);
 
 function badgeVariant(tone: ReturnType<typeof statusTone>): 'neutral' | 'info' | 'success' | 'warning' | 'error' {
   switch (tone) {
@@ -175,7 +184,10 @@ function EventRow({ event }: { event: SfoEvent }): ReactNode {
 export function WorkPanel(): ReactNode {
   const projects = useStore(selProjects);
   const agents = useStore(selAgents);
-  const events = useStore(selEvents);
+  // The selector returns a stable cached list until a *substantive* event
+  // arrives, so streamed tokens from an Agent/pi turn cannot re-render this
+  // panel at token rate.
+  const recentEvents = useStore(selRecentEvents, sameEventList);
   const context = useStore(selContext);
 
   const sortedProjects = [...projects].sort((a, b) => {
@@ -185,10 +197,6 @@ export function WorkPanel(): ReactNode {
     return (Number(b.updated_at) || 0) - (Number(a.updated_at) || 0);
   });
   const activeAgents = agents.filter((agent) => ACTIVE_AGENT_STATUSES.has(agent.status));
-  const recentEvents = [...events]
-    .filter((event) => !EPHEMERAL_EVENTS.has(event.type))
-    .sort((a, b) => (Number(b.seq) || 0) - (Number(a.seq) || 0))
-    .slice(0, 12);
 
   return (
     <VStack gap={4} padding={4} height="100%" isScrollable>

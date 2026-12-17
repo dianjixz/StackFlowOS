@@ -740,4 +740,10 @@
      GET /api/chat 恢复）并可停止。
 4. **测试**：`tests/test_chat_cancel.py`（3 例：忙时 409、取消保留部分答案并可继续、关停不写停止消息）、
    `tests/test_web.py` 增 busy/cancel 路由契约、`tests/test_front_chat_ui.py`（思考布局/顺序/
-   memo/事件流/停止/响应式/窗口/草稿保留/pi 折叠思考）。相关 86 例通过；全量见下。
+   memo/事件流/停止/响应式/窗口/草稿保留/pi 折叠思考）。全量：**1679 passed / 3 skipped /
+   832 subtests / 0 failed**。
+5. **Agent 对话同样加固**：`ChatView` 的 `MessageRow` 改 `memo`；`useAgentChat` 把
+   `agent.chat.delta` 按 60ms 批量折叠（终态/assistant 消息立即 flush，pending 上限 240），
+   不再每个 delta 重渲染整屏；WorkPanel 改选“非 ephemeral 最近 12 条”稳定切片（过滤
+   `pi.delta/pi.thinking.delta/pi.tool.delta`），后台 Agent/pi 流式时不再拖着工作台重渲染。
+   隔离实测 Agent 对话多工具回合：长任务 0、最大帧间隔 17ms（无控制台错误）。
