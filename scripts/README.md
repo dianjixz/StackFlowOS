@@ -31,8 +31,9 @@ scripts/test-report.sh tests/test_sec_sandbox.py -k landlock
 解释器顺序（测试要 import `pynng`，请用已装好项目依赖的解释器）：
 
 1. `SFO_PYTHON`（显式指定）
-2. `/tmp/sfo-venv/bin/python`（本机既定环境，见 `docs/team-plan.md`）
-3. `python3`
+2. `$ROOT/.venv/bin/python`（仓库内本地虚拟环境，已装 pytest + pynng 时优先）
+3. `/tmp/sfo-venv/bin/python`（旧共享虚拟环境，若仍存在）
+4. `python3`（系统解释器）
 
 ```bash
 SFO_PYTHON=/path/to/venv/bin/python scripts/test-report.sh

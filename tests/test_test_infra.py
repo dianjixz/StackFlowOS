@@ -27,6 +27,8 @@ from tests.conftest import (
     IPC_PATH_LIMIT,
     REPO,
     TMP_ROOT,
+    _cleanup_new_scratch,
+    _scratch_entries,
     git_scratch_dir,
     ipc_dir_skip_reason,
     ipc_path_bytes,
@@ -159,6 +161,28 @@ class IpcPathHelperTests(unittest.TestCase):
         except ModuleNotFoundError as exc:  # pynng not installed for this run
             self.skipTest(f"transport dependencies unavailable: {exc}")
         self.assertEqual(IPC_PATH_LIMIT, MAX_IPC_PATH_BYTES)
+
+
+class ScratchCleanupTests(unittest.TestCase):
+    """A green session removes only scratch created during that session."""
+
+    def test_cleanup_removes_new_entries_and_keeps_existing(self) -> None:
+        scratch = Path(tempfile.mkdtemp(prefix="sfo-cleanup-"))
+        (scratch / "nested").mkdir()
+        (scratch / "nested" / "file.txt").write_text("x", encoding="utf-8")
+        before = {str(entry) for entry in _scratch_entries()}
+        self.assertIn(str(scratch), before)
+        created = Path(tempfile.mkdtemp(prefix="sfo-new-"))
+        (created / "a.txt").write_text("new", encoding="utf-8")
+        try:
+            removed = _cleanup_new_scratch(before)
+            self.assertGreaterEqual(removed, 1)
+            self.assertFalse(created.exists())
+            self.assertTrue(scratch.exists())
+        finally:
+            import shutil
+            shutil.rmtree(scratch, ignore_errors=True)
+            shutil.rmtree(created, ignore_errors=True)
 
 
 class DevExtrasTests(unittest.TestCase):

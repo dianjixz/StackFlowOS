@@ -786,3 +786,89 @@
   另测：多工具回合运行中切走，菜单显示「回复中」；切回忙碌话题时显示停止按钮，
   点停止后落盘部分正文 +「（已停止本轮回复）」，可继续发送。
 - **全量**：1694 passed / 3 skipped / 851 subtests / 0 failed（`/tmp/sfo-full-pytest7.log`）。
+
+### 16:26–17:10 全量审计（4 路并行：运行态 / 代码 / 质量门禁 / 文档）
+
+操作员问「当前 StackFlowOS 还有什么问题吗」。4 路子代理只读审计，未改文件、未重启 hub：
+
+- **运行态**：hub 健康、15 单元 online、0 pending/lease；发现 2 个高危——① 凭据明文落进
+  events/chat/pi/备份（events.jsonl 含 api_key、SFO_WEB_TOKEN、operator 长期 token；
+  chat.json 含 token；pi jsonl 含 api_key；根因 pi bridge/chat 事件未 redact）；
+  ② shell 放行规则可绕过（`python3 -c`、`cat` 工作区外文件、`sed -i` 均 allow high，
+  `path_prefix` 只校验 cwd，`sandbox=off`，worker 同 uid）。中危：正常退出 worker 留
+  zombie + 日志 fd（aggregator.4 PID 53972 已 1.5h）、审批超时静默（0 通知 sink）、
+  p-3 健康检查永久 not_ready（且 scaffold 建议会弄脏 attached-rw 仓库）、备份 23 天未
+  更新且缺 `agent-context.db`/`pi/`、主对话刷新只显示 80/200 条、tmp 464MB、45 个历史
+  Agent 不清理、pi 生命周期/备份缺口、patrol 事件刷屏（33k 条占 57%）。
+- **代码审查**：复现 H1 初始加载竞态（SSE backlog 把后台话题 delta 当当前话题，UI 永久
+  busy）、归档全部话题落回已归档、>4000 字用户消息在 prompt 重复、权限视图漏计通配
+  规则与常驻规则 scope 未脱敏、chat.json 坏文件/坏行阻止启动、event.query 0 时间戳
+  返回最旧 N 条、operator shell 取消不杀子进程、unit.allocate 复用历史 id、v2 chat.json
+  2.5MB 写放大等。
+- **质量门禁**：独立复跑全量 1694 passed / 3 skipped / 851 subtests；前端 tsc/build 绿；
+  `/tmp` 隔离重建 73 个产物与已提交 webassets sha256 完全一致；但前端测试多为源码字符串
+  断言（假绿）、`.venv` 缺 pynng、无 lint/CI、分支领先 origin 17 commits。
+- **文档**：known-limitations 基线落后 47 commits；README 写「助手不能碰宿主 shell」与
+  实现相反、8 屏缺 pi；architecture/operations 多处过期（TLS、步数、`agent-context.db`
+  路径、`--include-projects`）；deploy unit 与线上漂移。
+
+### 17:10–18:25 修复（用户指示：除 凭据 与 shell 放行规则 外全部修）
+
+4 路并行实现（chat-core / runtime-ops / frontend / docs），lead 集成、回归、重建资产、部署：
+
+- **对话核心（chat-core）**：归档全归档→自动新建可写空话题；`MAX_THREADS=100`（create
+  硬上限、兜底软上限）；chat.json v2 去掉顶层 `messages`/`summary` 镜像 + 紧凑 JSON +
+  `meta.tools.args` 截断（2,526,545 → **974,877 bytes**，-61%；旧 v1 与带镜像旧 v2 可
+  迁移）；坏 JSON 隔离 `chat.json.corrupt-<ts>`、坏 thread/消息行跳过；>4000 字当前用户
+  消息只注入一次完整原文；自动标题严格 ≤28 字（含省略号）；权限视图通配规则计入每行、
+  `_annotate_rule` 返回 scope 脱敏（匹配仍用 raw）。
+- **运行态/编排（runtime-ops）**：`reap_exited()` + monitor 周期回收（timeout=0 也运行）
+  解决 zombie/fd；`run_shell` CancelledError 杀进程组；`unit.allocate` 用 `fresh_work_id`；
+  `prune_finished(keep_days=7)` 清理旧终态 roster 并持久化 `retired_unit_ids` 防 unit_id
+  复用；agent 与 operator 的 `event.query` 缺省/0 边界返回最近 N 条；attached/external
+  缺骨架改 WARN 且不再建议 scaffold；`agents.active` 只算阻塞开放任务的 blocked；
+  `storage.tmp_keep_days=7` 启动清理过期 tmp；备份纳入 `agent-context.db(-wal|-shm)` 与
+  `pi`，新增 `deploy/stackflowos-backup.service/.timer`；`on_project_closed` 扩展钩子停 pi；
+  `/api/approvals` 返回 `timeouts`；`notify_events` 默认改为真实事件
+  `approval.requested/expired/timeout + failure.detected + agent.failed + sys.booted/shutdown`；
+  `deploy/stackflowos.service` 与线上 unit 指令同步；CLI scaffold 对 external 项目 stderr 警告。
+- **前端（frontend）**：`bootStore` 先等 `/api/state` 再连 SSE；`!loaded` 丢弃 `chat.*`、
+  `forActive` 要求 thread 匹配、首次快照/切换替换 chat 并清 stream/typing/steps；
+  Chat 屏用 `GET /api/chat?limit=200` 拉全量历史并按 id merge（200 条可逐页查看）；
+  WorkPanel 过滤 patrol/lease.renewed，Events 屏默认隐藏巡检心跳（Switch 可显示）；
+  `approval.timeout` 入库 + error toast，审批屏顶部可折叠/可关闭超时横幅；
+  删 `Placeholder.tsx`、`shell.run` 示例改 `shell.exec`；新增 `webui/tests/store-behavior.test.mjs`
+  （esbuild 真跑 store，9 例）并接入 `npm test`。
+- **文档（docs）**：11 个文档刷新——README（shell 事实、9 屏含 pi、5 tab、规则位置、多话题
+  边界、超时/巡检/备份/清理/配置）；known-limitations 重写为 16 条（含 operator shell、pi
+  Posture A、多话题、attached-rw、权限视图、autonomy/roster、备份覆盖；如实记录凭据/shell
+  规则暂不收紧）；architecture RPC/API/事件/扩展/模块/测试/配置全面更新；operations 路径/
+  备份/timer/`--include-projects` 修正；onboarding、team/{pi,front,ops,dist}、deploy/README、
+  webui/README 对齐。
+- **lead 侧**：修 `.venv`（补装 pynng/pytest-subtests）；`scripts/test-report.sh` 解释器顺序
+  （`SFO_PYTHON` → `.venv` → `/tmp/sfo-venv` → `python3`）；`tests/conftest.py` 成功会话
+  自动清理本次新建 scratch（并发 pytest 时跳过），`tests/test_test_infra.py` 增单测。
+
+### 18:25–18:35 回归、部署与清理
+
+- **全量回归**：`.venv/bin/python` 下 `scripts/test-report.sh` →
+  **1752 passed / 2 skipped / 864 subtests / 125.80s / exit 0**（2 skip：mDNS 环境、
+  pyzmq 未装；报告 `.stackflowos/test-report/{pytest.log,junit.xml}`；conftest 清理 393 个
+  scratch 路径）。前端 `npm test` **13 passed**、`typecheck`/`build` 通过；
+  `scripts/build_webui.sh` 重建 `stackflowos/webassets`。
+- **备份与 timer**：安装 `deploy/stackflowos-backup.{service,timer}` 到 `~/.config/systemd/user`，
+  `enable --now`；17:44 重启前备份 6.5MB、18:23 重启后备份 6.2MB（manifest 含
+  `agent-context.db(-wal|-shm)`/`pi`，`run/tmp/logs/backups` 0 项）；下次 03:35。
+- **部署**：17:46:48 `systemctl --user restart stackflowos-hub.service`（PID 261849），
+  `/healthz` 200；启动日志 `pruned 242 stale tmp entries`，无 ERROR。
+- **线上验收**：chat.json 974,877B（keys 仅 version/active_thread_id/threads，200 条保留）；
+  agents 45→16、`retired_unit_ids` 29；`.stackflowos/tmp` 464M/300 项 → 0 项
+  （启动清 242 + 手工清 58 今日测试残留），`.stackflowos` 526M→67M；p-3 健康检查
+  `ready=true`（0 fail/4 warn/8 ok）；dry-run 巡检 findings 1→0（headline 系统正常）；
+  `/api/approvals` 含 `timeouts`；旧 zombie PID 53972 随重启消失，新 hub 无 defunct。
+- **浏览器 E2E（live）**：经 `sfo url` 登录；对话可加载 200 条（最早一条「删除了吗？」可见、
+  「显示更早」消失）；现场面板显示 sys/unit 实质事件（无 patrol）；事件页默认 0 条
+  `autonomy.patrol`、开关后出现；项目页无「项阻断」；agents 16；approvals/units/autonomy/
+  settings 全部 0 console error；截图 `/tmp/live-after-*.png`。
+- **分支**：按阶段本地提交并推送 `feat/chat-rolling-summary` 到 origin（不直接合并 main；
+  PR/合并由操作员决定）。审计处置对照与未处理项见 `review/2026-12-17-audit-fixes.md`。

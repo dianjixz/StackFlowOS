@@ -25,6 +25,7 @@ for any test subset, including runs that only exercise pure-Python units::
 from __future__ import annotations
 
 import os
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -129,3 +130,106 @@ def require_ipc_dir(testcase, directory: Path | str, *,
     reason = ipc_dir_skip_reason(directory, label=label)
     if reason is not None:
         testcase.skipTest(reason)
+
+
+# ---------------------------------------------------------------------------
+# scratch cleanup: keep the checkout's live state dir clean after a green run
+# ---------------------------------------------------------------------------
+def _scratch_entries() -> list[Path]:
+    """Top-level scratch entries a test session may create.
+
+    Some legacy tests still use ``REPO/.stackflowos/tmp`` (the live state
+    directory's scratch folder) or ``/tmp/sfo-*`` instead of :func:`tmp_root`.
+    Recording the entries present before the session lets us delete only what
+    this run created, leaving the operator's existing files untouched.
+    """
+    entries: list[Path] = []
+    state_tmp = REPO / ".stackflowos" / "tmp"
+    if state_tmp.is_dir():
+        entries.extend(state_tmp.iterdir())
+    system_tmp = Path(tempfile.gettempdir())
+    if system_tmp.is_dir():
+        for entry in system_tmp.iterdir():
+            if entry.name.startswith("sfo-"):
+                entries.append(entry)
+    return entries
+
+
+def _cleanup_new_scratch(before: set[str]) -> int:
+    removed = 0
+    for entry in _scratch_entries():
+        if str(entry) in before:
+            continue
+        try:
+            if entry.is_symlink() or entry.is_file():
+                entry.unlink()
+            elif entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+            removed += 1
+        except OSError:  # pragma: no cover - best effort cleanup
+            pass
+    return removed
+
+
+def _other_pytest_running() -> bool:
+    """True when another pytest process is active (avoid deleting its scratch).
+
+    Parallel development runs targeted pytest invocations while one session
+    may finish first; deleting scratch created after its snapshot would yank
+    directories out from under the other run.
+    """
+    proc = Path("/proc")
+    if not proc.is_dir():  # pragma: no cover - non-Linux
+        return False
+    own = os.getpid()
+    ancestors: set[int] = set()
+    pid = own
+    for _ in range(32):
+        try:
+            stat = (proc / str(pid) / "stat").read_text("utf-8", "ignore")
+            ppid = int(stat.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+        if ppid <= 1 or ppid in ancestors:
+            break
+        ancestors.add(ppid)
+        pid = ppid
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        other = int(entry.name)
+        if other == own or other in ancestors:
+            continue
+        try:
+            parts = [part for part in (entry / "cmdline").read_bytes()
+                     .decode("utf-8", "ignore").split("\0") if part]
+        except OSError:
+            continue
+        if not parts or not any("pytest" in part for part in parts[:4]):
+            continue
+        exe = Path(parts[0]).name
+        if "python" in exe or "pytest" in exe:
+            return True
+    return False
+
+
+def pytest_sessionstart(session) -> None:
+    session._sfo_scratch_before = {str(entry) for entry in _scratch_entries()}
+
+
+def pytest_sessionfinish(session, exitstatus) -> None:
+    """Delete scratch created by a green run; keep it on failure for triage."""
+    before = getattr(session, "_sfo_scratch_before", None)
+    if before is None:
+        return
+    if os.environ.get("SFO_KEEP_TEST_SCRATCH"):
+        return
+    if exitstatus != 0:
+        print("\n[conftest] pytest failed; scratch directories were kept for "
+              "triage (set SFO_KEEP_TEST_SCRATCH=1 to always keep them).")
+        return
+    if _other_pytest_running():
+        return
+    removed = _cleanup_new_scratch(before)
+    if removed:
+        print(f"\n[conftest] cleaned {removed} scratch path(s) created by this run.")

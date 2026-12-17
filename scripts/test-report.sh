@@ -10,11 +10,11 @@
 # This always runs real pytest; skipped tests are reported as skipped, never as
 # passed.  The exit status is pytest's own exit status.
 #
-# Interpreter order (the suite needs pynng, so use a venv that has the project
-# dependencies installed; the machine default is /tmp/sfo-venv):
+# Interpreter order (the suite needs pynng + pytest):
 #   1. $SFO_PYTHON
-#   2. /tmp/sfo-venv/bin/python (if present, as documented in docs/team-plan.md)
-#   3. python3 from PATH
+#   2. $ROOT/.venv/bin/python (local project venv, when present)
+#   3. /tmp/sfo-venv/bin/python (legacy shared venv, if still present)
+#   4. python3 from PATH (the system interpreter this checkout ships with)
 #
 # Reports are written under .stackflowos/test-report/ (gitignored):
 #   junit.xml   machine-readable results parsed for the summary
@@ -26,6 +26,9 @@ cd "$ROOT"
 
 if [[ -n "${SFO_PYTHON:-}" ]]; then
   PY="$SFO_PYTHON"
+elif [[ -x "$ROOT/.venv/bin/python" ]] \
+    && "$ROOT/.venv/bin/python" -c "import pytest, pynng" >/dev/null 2>&1; then
+  PY="$ROOT/.venv/bin/python"
 elif [[ -x /tmp/sfo-venv/bin/python ]]; then
   PY=/tmp/sfo-venv/bin/python
 else
