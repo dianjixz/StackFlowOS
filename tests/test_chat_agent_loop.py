@@ -161,6 +161,45 @@ class ChatAgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(provider.calls), 2)
         self.assertEqual(len(self.events("chat.step")), 1)
 
+    async def test_the_repeat_limit_is_a_live_config_value(self):
+        # The console writes operator.repeat_call_limit; the loop must
+        # read it per turn (no restart) and allow that many identical calls.
+        self.assertEqual(self.app.chat._loop_repeat_limit(), 1)
+        await self.app.update_config({"operator": {"repeat_call_limit": 3}})
+        self.assertEqual(self.app.chat._loop_repeat_limit(), 3)
+
+        same = call("c1", "sys_status")
+        provider = NativeProvider([same, call("c2", "sys_status"),
+                                   call("c3", "sys_status"),
+                                   call("c4", "sys_status"),
+                                   "第四次重复应该被拦下"])
+        self.app.chat.provider = provider
+        answer = await self.app.chat._llm_reply("反复查状态")
+
+        self.assertIn("重复同一个调用", answer)
+        self.assertIn("连续第 4 次", answer)
+        self.assertEqual(len(provider.calls), 4)
+        self.assertEqual(len(self.events("chat.step")), 3)
+
+    async def test_repeat_detection_can_be_switched_off(self):
+        await self.app.update_config({"operator": {"repeat_call_limit": 0}})
+        self.assertEqual(self.app.chat._loop_repeat_limit(), 0)
+
+        self.app.config.operator.max_tool_steps = 5
+        same = call("c1", "sys_status")
+        provider = NativeProvider([same, call("c2", "sys_status"),
+                                   call("c3", "sys_status"),
+                                   call("c4", "sys_status"),
+                                   call("c5", "sys_status"),
+                                   call("c6", "sys_status")])
+        self.app.chat.provider = provider
+        answer = await self.app.chat._llm_reply("反复查状态")
+
+        # 0 means off: only the step cap stops it, never the repeat guard.
+        self.assertNotIn("重复同一个调用", answer)
+        self.assertIn("已达到工具步数上限（5 步）", answer)
+        self.assertEqual(len(provider.calls), 5)
+
     async def test_step_budget_runs_out_honestly(self):
         self.app.config.operator.max_tool_steps = 2
         provider = NativeProvider([
@@ -203,6 +242,15 @@ class ChatAgentLoopTests(unittest.IsolatedAsyncioTestCase):
                     await self.app.update_config(
                         {"operator": {"max_tool_steps": bad}})
         self.assertEqual(self.app.chat._loop_max_steps(), 12)
+
+    async def test_an_invalid_repeat_limit_is_refused(self):
+        from stackflowos.errors import SfoError
+        for bad in (11, -1):
+            with self.subTest(value=bad):
+                with self.assertRaises(SfoError):
+                    await self.app.update_config(
+                        {"operator": {"repeat_call_limit": bad}})
+        self.assertEqual(self.app.chat._loop_repeat_limit(), 1)
 
     async def test_zero_steps_means_no_cap(self):
         # 0 is the documented "unlimited" value: it must survive config

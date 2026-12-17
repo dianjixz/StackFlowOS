@@ -41,6 +41,8 @@ MAX_HISTORY = 200
 
 #: Fallback tool-step budget when no ``operator.max_tool_steps`` is available.
 MAX_CHAT_STEPS = 12
+#: Identical-call tolerance when no operator.repeat_call_limit is set.
+DEFAULT_REPEAT_CALL_LIMIT = 1
 #: Wall-clock budget for the whole turn; each provider call has its own timeout,
 #: this only stops a slow model from stacking six of them.
 CHAT_LOOP_BUDGET_S = 240.0
@@ -1177,6 +1179,25 @@ class ChatService:
             value = MAX_CHAT_STEPS
         return 0 if value <= 0 else max(1, min(64, value))
 
+    def _loop_repeat_limit(self) -> int:
+        """Identical-call tolerance per turn (operator.repeat_call_limit).
+
+        The guard used to be hard-wired to one repeat, and the operator
+        could not tune it; it is now a live config value.  0 switches the
+        guard off entirely, and the value is clamped to 0..10 so a typo
+        cannot turn one turn into an unbounded retry loop.
+        """
+        configured = getattr(getattr(self.app, "config", None),
+                             "operator", None)
+        raw = getattr(self, "repeat_call_limit", None)
+        if raw is None and configured is not None:
+            raw = getattr(configured, "repeat_call_limit", None)
+        try:
+            value = int(raw if raw is not None else DEFAULT_REPEAT_CALL_LIMIT)
+        except (TypeError, ValueError):
+            value = DEFAULT_REPEAT_CALL_LIMIT
+        return max(0, min(10, value))
+
     def _operator_runner(self) -> Any:
         return (getattr(self.app, "operator_tool", None)
                 or getattr(self.app, "assistant_tool", None))
@@ -1211,6 +1232,8 @@ class ChatService:
         deadline = time.monotonic() + budget
         last_signature: tuple | None = None
         last_summary = ""
+        repeat_limit = self._loop_repeat_limit()
+        repeat_count = 0
         last_tool: tuple[str, dict, dict] | None = None
         for step in range(1, stop + 1):
             if self._closed:
@@ -1233,8 +1256,11 @@ class ChatService:
                 signature = tuple((name, json.dumps(args, sort_keys=True,
                                                     ensure_ascii=False, default=str))
                                   for _call, _rid, name, args in plan)
-                if signature == last_signature:
-                    return self._repeat_notice(last_summary)
+                repeat_count = (repeat_count + 1
+                                if signature == last_signature else 0)
+                if repeat_limit and repeat_count >= repeat_limit:
+                    return self._repeat_notice(last_summary,
+                                               repeat_count + 1)
                 last_signature = signature
                 messages.append({"role": "assistant", "content": raw or "",
                                  "tool_calls": [
@@ -1263,8 +1289,11 @@ class ChatService:
                 args = action.get("args") if isinstance(action.get("args"), dict) else {}
                 signature = ((name, json.dumps(args, sort_keys=True,
                                                ensure_ascii=False, default=str)),)
-                if signature == last_signature:
-                    return self._repeat_notice(last_summary)
+                repeat_count = (repeat_count + 1
+                                if signature == last_signature else 0)
+                if repeat_limit and repeat_count >= repeat_limit:
+                    return self._repeat_notice(last_summary,
+                                               repeat_count + 1)
                 last_signature = signature
                 messages.append({"role": "assistant", "content": raw})
                 content, last_summary = await self._run_tool(
@@ -1350,9 +1379,15 @@ class ChatService:
         return forward
 
     @staticmethod
-    def _repeat_notice(summary: str) -> str:
-        notice = "模型在重复同一个调用，我停下了（重复执行不会带来新信息）。"
-        return f"{summary}\n\n{notice}" if summary else notice
+    def _repeat_notice(summary: str, times: int = 2) -> str:
+        notice = (
+            f"模型在重复同一个调用（连续第 {times} 次），我停下了；"
+            "重复执行不会带来新信息。")
+        tail = (
+            f"（上限由 operator.repeat_call_limit 控制，当前 {times - 1}；"
+            "在「设置 → 助手」里可调，0 = 关闭检测。）")
+        head = f"{summary}\n\n" if summary else ""
+        return head + notice + tail
 
     async def _run_tool(self, runner: Any, name: str, args: dict,
                         step: int) -> tuple[str, str]:

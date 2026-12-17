@@ -196,16 +196,24 @@ def _spec(name: str, capability: str, description: str, args: dict,
 
 
 TOOLS: dict[str, ToolSpec] = {spec.name: spec for spec in (
-    _spec("fs.read", "fs.read", "读取 workspace 内的文本文件",
-          {"path": "string", "max_bytes": "integer"}),
+    _spec("fs.read", "fs.read",
+          "读取 workspace 内的文本文件（支持 offset/max_bytes 分页，"
+          "返回 truncated/next_offset/total_bytes）",
+          {"path": "string", "max_bytes": "integer", "offset": "integer"}),
     _spec("fs.list", "fs.list", "列出 workspace 内的目录",
           {"path": "string"}),
     _spec("fs.write", "fs.write", "写入 workspace 内的文件（自动建父目录）",
           {"path": "string", "content": "string"}, "medium"),
     _spec("fs.delete", "fs.delete", "删除 workspace 内的文件或目录",
           {"path": "string"}, "high"),
-    _spec("shell.exec", "shell.exec", "在 workspace 内执行 shell 命令",
-          {"command": "string", "cwd": "string", "timeout_s": "number"}, "high"),
+    _spec("shell.exec", "shell.exec",
+          "在 workspace 内执行 shell 命令。一次只允许一条简单命令，"
+          "禁止管道/与号/分号/重定向/反引号/美元括号 等组合与重定向操作符"
+          "（会直接被拒绝，返回 BAD_REQUEST）；需要多步请分多次调用："
+          "grep 结果过长改用 fs.read 的 offset/max_bytes 分页，"
+          "统计行数改用 fs.list，连续 cat 用多次 fs.read",
+          {"command": "string", "cwd": "string", "timeout_s": "number"},
+          "high"),
     _spec("net.fetch", "net.fetch", "抓取 http/https 网页",
           {"url": "string", "max_bytes": "integer"}, "medium"),
     _spec("capability.call", "capability.call",
@@ -1347,15 +1355,40 @@ class ToolExecutor:
             raise ToolError(f"not a file: {path}")
         max_bytes = _arg_int(args, "max_bytes", DEFAULT_MAX_BYTES, minimum=1,
                              maximum=MAX_READ_BYTES)
+        offset = _arg_int(args, "offset", 0, minimum=0)
+        total_bytes = path.stat().st_size
+        if offset > total_bytes:
+            offset = total_bytes
         with path.open("rb") as handle:
+            if offset:
+                handle.seek(offset)
             raw = handle.read(max_bytes + 1)
         truncated = len(raw) > max_bytes
         body = raw[:max_bytes]
+        if truncated:
+            # 不要在 UTF-8 多字节字符中间切断，回退到最后一个完整字符边界。
+            for back in range(1, 4):
+                if len(body) - back <= 0:
+                    break
+                try:
+                    body[:len(body) - back].decode("utf-8")
+                except UnicodeDecodeError:
+                    continue
+                tail = body[len(body) - back:]
+                try:
+                    tail.decode("utf-8")
+                except UnicodeDecodeError:
+                    body = body[:len(body) - back]
+                break
+        next_offset = offset + len(body) if truncated else None
         return {
             "path": str(path),
             "content": body.decode("utf-8", "replace"),
             "truncated": truncated,
             "bytes": len(body),
+            "offset": offset,
+            "total_bytes": total_bytes,
+            "next_offset": next_offset,
         }
 
     async def _fs_list(self, args: dict, scope: dict) -> dict:

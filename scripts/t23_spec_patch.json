@@ -1,0 +1,6 @@
+{
+  "target": "stackflowos/agents/tools.py",
+  "marker": "禁止 | && ; > < 反引号",
+  "old": "    _spec(\"shell.exec\", \"shell.exec\", \"在 workspace 内执行 shell 命令\",\n          {\"command\": \"string\", \"cwd\": \"string\", \"timeout_s\": \"number\"}, \"high\"),\n",
+  "new": "    _spec(\"shell.exec\", \"shell.exec\",\n          \"在 workspace 内执行 shell 命令。一次只允许一条简单命令：禁止 | && ; > < \"\n          \"反引号 $() 等组合/重定向操作符（否则直接 BAD_REQUEST）；需要多步请分多次调用，\"\n          \"例如 grep 结果过长改用 fs.read 的 offset/max_bytes 分页，\"\n          \"ls 计数改用 fs.list，连续 cat 改用两次 fs.read\",\n          {\"command\": \"string\", \"cwd\": \"string\", \"timeout_s\": \"number\"}, \"high\"),\n"
+}

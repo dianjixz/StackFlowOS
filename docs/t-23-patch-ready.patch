@@ -1,0 +1,15 @@
+--- a/stackflowos/agents/tools.py
++++ b/stackflowos/agents/tools.py
+@@ -206,7 +206,13 @@
+     _spec("fs.delete", "fs.delete", "删除 workspace 内的文件或目录",
+           {"path": "string"}, "high"),
+-    _spec("shell.exec", "shell.exec", "在 workspace 内执行 shell 命令",
++    _spec("shell.exec", "shell.exec",
++          "在 workspace 内执行 shell 命令。一次只允许一条简单命令，"
++          "禁止 | && ; > < 反引号 $() 等组合/重定向操作符"
++          "（会直接返回 BAD_REQUEST）；需要多步请分多次调用："
++          "grep 结果太长改用 fs.read 的 offset/max_bytes 分页，"
++          "ls|wc -l 改用 fs.list，cat a && cat b 用两次 fs.read",
+           {"command": "string", "cwd": "string", "timeout_s": "number"}, "high"),
+     _spec("net.fetch", "net.fetch", "抓取 http/https 网页",
+           {"url": "string", "max_bytes": "integer"}, "medium"),

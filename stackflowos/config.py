@@ -164,6 +164,12 @@ class OperatorCfg:
     #: 0 means "no step cap": the loop then runs until the model answers,
     #: the turn hits its wall-clock breaker, or it repeats itself.
     max_tool_steps: int = 12
+    #: How many times one identical tool call may repeat inside a single
+    #: turn before the loop stops.  1 keeps the historical behaviour (a
+    #: second identical call ends the turn); 3 allows three in a row; 0
+    #: disables repeat detection (the step cap and the wall-clock breaker
+    #: still apply).  Hot-reloadable, editable in Settings - Assistant.
+    repeat_call_limit: int = 1
     #: Commands the assistant shell may start (basename match).
     shell_commands: list[str] = field(default_factory=lambda: [
         "git", "python3", "pytest", "ls", "cat", "grep", "find",
@@ -781,6 +787,8 @@ def _validate_section(name: str, section: Any) -> None:
         if not (256 <= section.audit_max_field_chars <= 65536):
             raise ConfigError("security.audit_max_field_chars out of range")
     elif name == "operator":
+        if not (0 <= section.repeat_call_limit <= 10):
+            raise ConfigError("operator.repeat_call_limit out of range (0..10; 0 = off)")
         if not (0 <= section.max_tool_steps <= 64):
             raise ConfigError("operator.max_tool_steps out of range (0..64; 0 = unlimited)")
         if not section.shell_commands or any(

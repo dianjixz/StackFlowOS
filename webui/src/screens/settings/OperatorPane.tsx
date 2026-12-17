@@ -44,6 +44,7 @@ export function OperatorPane(): ReactNode {
   const securityCfg = asDict(config?.security);
 
   const [maxSteps, setMaxSteps] = useState<number | null>(null);
+  const [repeatLimit, setRepeatLimit] = useState<number | null>(null);
   const [shellTimeout, setShellTimeout] = useState<number | null>(null);
   const [shellCommands, setShellCommands] = useState('');
   const [saving, setSaving] = useState(false);
@@ -53,6 +54,9 @@ export function OperatorPane(): ReactNode {
     setMaxSteps(
       operatorCfg.max_tool_steps === undefined || operatorCfg.max_tool_steps === null
         ? null : Number(operatorCfg.max_tool_steps));
+    setRepeatLimit(
+      operatorCfg.repeat_call_limit === undefined || operatorCfg.repeat_call_limit === null
+        ? null : Number(operatorCfg.repeat_call_limit));
     setShellTimeout(
       operatorCfg.shell_timeout_s === undefined || operatorCfg.shell_timeout_s === null
         ? null : Number(operatorCfg.shell_timeout_s));
@@ -68,6 +72,13 @@ export function OperatorPane(): ReactNode {
     }
     if (Number(maxSteps) !== Number(operatorCfg.max_tool_steps ?? NaN)) {
       patch.max_tool_steps = Math.round(Number(maxSteps));
+    }
+    if (repeatLimit === null || !Number.isFinite(repeatLimit)) {
+      setError(tr('settings.operator.invalid.repeat'));
+      return;
+    }
+    if (Number(repeatLimit) !== Number(operatorCfg.repeat_call_limit ?? NaN)) {
+      patch.repeat_call_limit = Math.round(Number(repeatLimit));
     }
     if (shellTimeout !== null && Number(shellTimeout) !== Number(operatorCfg.shell_timeout_s ?? NaN)) {
       patch.shell_timeout_s = Number(shellTimeout);
@@ -98,7 +109,7 @@ export function OperatorPane(): ReactNode {
     } finally {
       setSaving(false);
     }
-  }, [maxSteps, shellTimeout, shellCommands, operatorCfg, tr]);
+  }, [maxSteps, repeatLimit, shellTimeout, shellCommands, operatorCfg, tr]);
 
   return (
     <VStack gap={4}>
@@ -130,6 +141,18 @@ export function OperatorPane(): ReactNode {
               isDisabled={!canWrite}
               isReadOnly={!canWrite}
               description={tr('settings.operator.max_steps.hint')}
+            />
+            <NumberInput
+              label={tr('settings.operator.repeat_limit')}
+              value={repeatLimit}
+              onChange={setRepeatLimit}
+              step={1}
+              isIntegerOnly
+              min={0}
+              max={10}
+              isDisabled={!canWrite}
+              isReadOnly={!canWrite}
+              description={tr('settings.operator.repeat_limit.hint')}
             />
             <NumberInput
               label={tr('settings.operator.shell_timeout')}
