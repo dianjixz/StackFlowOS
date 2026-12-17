@@ -14,6 +14,7 @@ export const zh: Record<string, string> = {
     'nav.home': '对话',
     'nav.projects': '项目',
     'nav.agents': 'Agent',
+    'nav.pi': 'pi Agent',
     'nav.units': '单元',
     'nav.approvals': '审批',
     'nav.events': '事件',
@@ -93,6 +94,7 @@ export const zh: Record<string, string> = {
     'route.unknown': '页面不存在',
     'route.unknown_text': '这个地址没有对应的应用。',
     'route.home': '返回对话',
+    'app.sub.pi': '在工作区里直接使用 pi：对话、工具调用、模型与会话',
     'app.title': 'StackFlow OS · 操作台',
 };
 
@@ -104,6 +106,7 @@ export const en: Record<string, string> = {
     'nav.home': 'Chat',
     'nav.projects': 'Projects',
     'nav.agents': 'Agents',
+    'nav.pi': 'pi Agent',
     'nav.units': 'Units',
     'nav.approvals': 'Approvals',
     'nav.events': 'Events',
@@ -183,5 +186,6 @@ export const en: Record<string, string> = {
     'route.unknown': 'Page not found',
     'route.unknown_text': 'No application lives at this address.',
     'route.home': 'Back to chat',
+    'app.sub.pi': 'Use pi directly in a workspace: chat, tool calls, models and sessions',
     'app.title': 'StackFlow OS · Console',
 };

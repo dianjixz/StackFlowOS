@@ -18,6 +18,7 @@ import {
   consumePiEvents,
   createCoalescedRefresh,
   createPiEventCursor,
+  drainPiEvents,
 } from './eventWindow.mjs';
 import {
   emptyDraft,
@@ -55,6 +56,10 @@ export interface PiSessionApi {
   error: string;
   unsupported: boolean;
   disabled: boolean;
+  /** `pi.enabled` is on but the executable is missing (HTTP 503). */
+  cliMissing: boolean;
+  /** A `new_session` command is in flight. */
+  resetting: boolean;
   messages: PiMessage[];
   draft: PiDraft;
   busy: boolean;
@@ -86,26 +91,38 @@ export function usePiSession(projectId: string): PiSessionApi {
   const [error, setError] = useState('');
   const [disabled, setDisabled] = useState(false);
   const [unsupported, setUnsupported] = useState(false);
+  const [cliMissing, setCliMissing] = useState(false);
+  const [resetting, setResetting] = useState(false);
   const [session, setSession] = useState<Record<string, unknown>>({});
   const [models, setModels] = useState<PiModelOption[]>([]);
   const [uiRequests, setUiRequests] = useState<PiUiRequest[]>([]);
   const [status, setStatus] = useState<PiStatus | null>(null);
   const eventCursor = useRef(createPiEventCursor());
+  // Always-current mirror of the store's event tail for command handlers
+  // (`newSession` drains it to fence off events from the previous session).
+  const eventsRef = useRef<SfoEvent[]>(events);
+  eventsRef.current = events;
   // Buffered pi.* events, flushed on a timer instead of one render per delta.
   const pending = useRef<SfoEvent[]>([]);
   const flushTimer = useRef<number | null>(null);
   const activeProject = useRef(projectId);
   const fullRefreshInFlight = useRef<{
     projectId: string;
+    epoch: number;
     promise: Promise<void>;
   } | null>(null);
   const coreRefresher = useRef<ReturnType<typeof createCoalescedRefresh> | null>(null);
+  // Bumped by `newSession`; responses and events from an older session are
+  // dropped instead of overwriting the fresh thread.
+  const sessionEpoch = useRef(0);
+  const newSessionInFlight = useRef(false);
 
   const refresh = useCallback(async (): Promise<void> => {
     const requestedProject = projectId;
     if (!requestedProject) return;
+    const epoch = sessionEpoch.current;
     const existing = fullRefreshInFlight.current;
-    if (existing?.projectId === requestedProject) return existing.promise;
+    if (existing?.projectId === requestedProject && existing.epoch === epoch) return existing.promise;
     const promise = (async (): Promise<void> => {
       try {
         const [state, thread, modelList, runtime] = await Promise.all([
@@ -114,7 +131,7 @@ export function usePiSession(projectId: string): PiSessionApi {
           request<PiResponse<{ models?: unknown }>>(`/api/pi/models${qs(requestedProject)}`),
           request<PiStatus>('/api/pi/status'),
         ]);
-        if (activeProject.current !== requestedProject) return;
+        if (activeProject.current !== requestedProject || sessionEpoch.current !== epoch) return;
         const stateData = (state.data || {}) as Record<string, unknown>;
         setSession(stateData);
         setMessages(normalizeMessages(thread.data?.messages));
@@ -123,21 +140,27 @@ export function usePiSession(projectId: string): PiSessionApi {
         setStatus(runtime);
         setDisabled(false);
         setUnsupported(false);
+        setCliMissing(false);
         setError('');
       } catch (err) {
-        if (activeProject.current !== requestedProject) return;
+        if (activeProject.current !== requestedProject || sessionEpoch.current !== epoch) return;
         if (isUnsupported(err)) {
           setUnsupported(true);
         } else if (err instanceof ApiError && err.status === 409) {
           setDisabled(true);
+        } else if (err instanceof ApiError && err.status === 503) {
+          setCliMissing(true);
+          setError(err instanceof Error ? err.message : String(err));
         } else {
           setError(err instanceof Error ? err.message : String(err));
         }
       } finally {
-        if (activeProject.current === requestedProject) setLoading(false);
+        if (activeProject.current === requestedProject && sessionEpoch.current === epoch) {
+          setLoading(false);
+        }
       }
     })();
-    fullRefreshInFlight.current = { projectId: requestedProject, promise };
+    fullRefreshInFlight.current = { projectId: requestedProject, epoch, promise };
     try {
       await promise;
     } finally {
@@ -150,25 +173,30 @@ export function usePiSession(projectId: string): PiSessionApi {
   const refreshCore = useCallback(async (): Promise<void> => {
     const requestedProject = projectId;
     if (!requestedProject) return;
+    const epoch = sessionEpoch.current;
     try {
       const [state, thread] = await Promise.all([
         request<PiResponse>(`/api/pi/state${qs(requestedProject)}`),
         request<PiResponse<{ messages?: unknown }>>(`/api/pi/thread${qs(requestedProject)}`),
       ]);
-      if (activeProject.current !== requestedProject) return;
+      if (activeProject.current !== requestedProject || sessionEpoch.current !== epoch) return;
       const stateData = (state.data || {}) as Record<string, unknown>;
       setSession(stateData);
       setMessages(normalizeMessages(thread.data?.messages));
       setBusy(Boolean(stateData.isStreaming));
       setDisabled(false);
       setUnsupported(false);
+      setCliMissing(false);
       setError('');
     } catch (err) {
-      if (activeProject.current !== requestedProject) return;
+      if (activeProject.current !== requestedProject || sessionEpoch.current !== epoch) return;
       if (isUnsupported(err)) {
         setUnsupported(true);
       } else if (err instanceof ApiError && err.status === 409) {
         setDisabled(true);
+      } else if (err instanceof ApiError && err.status === 503) {
+        setCliMissing(true);
+        setError(err instanceof Error ? err.message : String(err));
       } else {
         setError(err instanceof Error ? err.message : String(err));
       }
@@ -222,6 +250,9 @@ export function usePiSession(projectId: string): PiSessionApi {
     setError('');
     setDisabled(false);
     setUnsupported(false);
+    setCliMissing(false);
+    setResetting(false);
+    newSessionInFlight.current = false;
     setLoading(true);
     void refresh();
     return () => {
@@ -311,9 +342,14 @@ export function usePiSession(projectId: string): PiSessionApi {
   }, [command]);
 
   const abort = useCallback(async () => {
-    await simpleCommand('abort');
-    setBusy(false);
-  }, [simpleCommand]);
+    try {
+      await command({ type: 'abort' });
+      setBusy(false);
+    } catch (err) {
+      // Keep the busy flag when abort is refused/failed: the run is still live.
+      toastError(err);
+    }
+  }, [command]);
 
   const compact = useCallback(async () => {
     await simpleCommand('compact');
@@ -321,12 +357,44 @@ export function usePiSession(projectId: string): PiSessionApi {
   }, [simpleCommand, refresh]);
 
   const newSession = useCallback(async () => {
-    await simpleCommand('new_session');
-    setMessages([]);
-    setDraft(emptyDraft());
-    setUiRequests([]);
-    await refresh();
-  }, [simpleCommand, refresh]);
+    if (!projectId || newSessionInFlight.current) return;
+    const requestedProject = projectId;
+    newSessionInFlight.current = true;
+    setResetting(true);
+    try {
+      await command({ type: 'new_session' });
+      if (activeProject.current !== requestedProject) return;
+      // The reset was accepted: everything still in flight belongs to the old
+      // session.  Bump the epoch so late refreshes and settle reconciles are
+      // dropped, then drop buffered deltas and already-stored events so the old
+      // turn can never replay into the fresh session.
+      sessionEpoch.current += 1;
+      fullRefreshInFlight.current = null;
+      coreRefresher.current?.cancel();
+      // A settle reconcile may already be in flight for the old session; the
+      // coordinator is single-flight, so detach it and start a fresh one.
+      coreRefresher.current = createCoalescedRefresh(refreshCore, {
+        delay: SETTLE_REFRESH_MS,
+      });
+      pending.current = [];
+      if (flushTimer.current !== null) {
+        window.clearTimeout(flushTimer.current);
+        flushTimer.current = null;
+      }
+      drainPiEvents(eventsRef.current, projectId, eventCursor.current);
+      setMessages([]);
+      setDraft(emptyDraft());
+      setUiRequests([]);
+      setBusy(false);
+      setError('');
+      await refresh();
+    } catch (err) {
+      toastError(err);
+    } finally {
+      newSessionInFlight.current = false;
+      if (activeProject.current === requestedProject) setResetting(false);
+    }
+  }, [command, projectId, refresh, refreshCore]);
 
   const stopProcess = useCallback(async () => {
     try {
@@ -359,9 +427,8 @@ export function usePiSession(projectId: string): PiSessionApi {
   }, [projectId]);
 
   return {
-    loading, error, unsupported, disabled, messages, draft, busy, sending,
+    loading, error, unsupported, disabled, cliMissing, resetting, messages, draft, busy, sending,
     session, models, uiRequests, status, sse,
     refresh, send, abort, compact, stopProcess, newSession, setModel, respond,
   };
 }
-

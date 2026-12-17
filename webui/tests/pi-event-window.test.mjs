@@ -5,6 +5,7 @@ import {
   consumePiEvents,
   createCoalescedRefresh,
   createPiEventCursor,
+  drainPiEvents,
 } from '../src/screens/pi/eventWindow.mjs';
 
 function event(seq, type = 'pi.delta', projectId = 'p-1') {
@@ -75,4 +76,20 @@ test('project filtering happens before the cursor advances', () => {
     consumePiEvents(store, 'p-2', createPiEventCursor()).map((row) => row.seq),
     [20],
   );
+});
+
+test('draining events fences off the old turn before a new session', () => {
+  const cursor = createPiEventCursor();
+  const oldTurn = [event(1, 'pi.delta'), event(2, 'pi.settled')];
+
+  // Before `new_session` is accepted the old turn has already hit the store.
+  drainPiEvents(oldTurn, 'p-1', cursor);
+  assert.equal(cursor.seq, 2);
+
+  // A later effect pass sees the same tail: nothing from the old turn replays.
+  assert.deepEqual(consumePiEvents(oldTurn, 'p-1', cursor), []);
+
+  // Events from the fresh session (higher sequence) still arrive normally.
+  const fresh = consumePiEvents([...oldTurn, event(3, 'pi.delta')], 'p-1', cursor);
+  assert.deepEqual(fresh.map((row) => row.seq), [3]);
 });

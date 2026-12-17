@@ -51,6 +51,7 @@ export function UiRequestCard({
   } else if (pending.method === 'select') {
     body = (
       <VStack gap={2}>
+        <Text type="label" size="sm" weight="semibold">{t('pi.ui.select')}</Text>
         {(pending.options || []).map((option) => (
           <Button
             key={option}
@@ -99,7 +100,9 @@ export function UiRequestCard({
     <Card padding={3}>
       <VStack gap={2}>
         <HStack justify="between" align="center">
-          <Text type="label" weight="semibold">{pending.title || t('pi.ui.title')}</Text>
+          <Text type="label" weight="semibold">
+            {pending.title || (pending.method === 'select' ? t('pi.ui.select') : t('pi.ui.title'))}
+          </Text>
           <Text size="xsm" color="secondary">{pending.method}</Text>
         </HStack>
         {pending.message ? <Text size="sm">{pending.message}</Text> : null}

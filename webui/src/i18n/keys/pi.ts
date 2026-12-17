@@ -6,9 +6,6 @@
  */
 
 export const zh = {
-  'nav.pi': 'pi Agent',
-  'app.sub.pi': '在工作区里直接使用 pi：对话、工具调用、模型与会话',
-
   'pi.title': 'pi Agent',
   'pi.subtitle': '操作员自有终端 · 工具直接执行并写审计 · 不经审批队列',
   'pi.warning.title': '此屏的操作不经 SFO 审批',
@@ -41,6 +38,7 @@ export const zh = {
   'pi.action.abort': '停止本轮',
   'pi.action.model': '模型',
   'pi.action.new_session': '新会话',
+  'pi.new_session.busy': 'pi 正在运行本轮：先「停止本轮」再新建会话',
 
   'pi.thinking': '思考',
   'pi.tool.running': '执行中',
@@ -80,9 +78,6 @@ export const zh = {
 };
 
 export const en = {
-  'nav.pi': 'pi Agent',
-  'app.sub.pi': 'Use pi directly in a workspace: chat, tool calls, models and sessions',
-
   'pi.title': 'pi Agent',
   'pi.subtitle': 'Operator-owned terminal · tools run directly and are audited · no approval queue',
   'pi.warning.title': 'Actions here bypass SFO approvals',
@@ -115,6 +110,7 @@ export const en = {
   'pi.action.abort': 'Abort run',
   'pi.action.model': 'Model',
   'pi.action.new_session': 'New session',
+  'pi.new_session.busy': 'pi is running this turn: abort the run before starting a new session',
 
   'pi.thinking': 'Thinking',
   'pi.tool.running': 'Running',

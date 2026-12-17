@@ -53,6 +53,24 @@ export function consumePiEvents(events, projectId, cursor) {
 }
 
 /**
+ * Advance the cursor past every event already in the store.
+ *
+ * `newSession` calls this after the server accepted `new_session`: events from
+ * the previous session must not fold into the fresh thread, while events that
+ * arrive afterwards (and carry higher sequence numbers) still flow normally.
+ * Returning nothing makes the intent explicit: the drained batch is discarded,
+ * not replayed.
+ *
+ * @param {PiEvent[]} events
+ * @param {string} projectId
+ * @param {PiEventCursor} cursor
+ * @returns {void}
+ */
+export function drainPiEvents(events, projectId, cursor) {
+  consumePiEvents(events, projectId, cursor);
+}
+
+/**
  * Coalesce a burst of settle notifications into one single-flight refresh.
  *
  * A settled event is a reconciliation signal, not a reason to issue four HTTP

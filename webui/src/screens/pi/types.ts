@@ -250,6 +250,17 @@ export function toolTarget(tool: PiToolCall): string {
   }
 }
 
+/** Full, human-readable tool arguments for the audit/detail views. */
+export function toolArgs(tool: PiToolCall): string {
+  if (tool.args == null) return '';
+  if (typeof tool.args === 'string') return tool.args;
+  try {
+    return JSON.stringify(tool.args, null, 2);
+  } catch {
+    return String(tool.args);
+  }
+}
+
 export function toolOutput(tool: PiToolCall): string {
   return tool.output || tool.partial || '';
 }

@@ -41,6 +41,10 @@ def out(record, ending="\n"):
     sys.stdout.flush()
 
 
+session_id = "s-1"
+messages = []
+
+
 for line in sys.stdin:
     if not line.strip():
         continue
@@ -50,10 +54,11 @@ for line in sys.stdin:
     if kind == "get_state":
         out({"id": rid, "type": "response", "command": "get_state",
              "success": True,
-             "data": {"sessionId": "s-1", "cwd": "/tmp", "model": "mock"}})
+             "data": {"sessionId": session_id, "cwd": "/tmp",
+                      "model": "mock", "messageCount": len(messages)}})
     elif kind == "get_messages":
         out({"id": rid, "type": "response", "command": "get_messages",
-             "success": True, "data": {"messages": []}})
+             "success": True, "data": {"messages": messages}})
     elif kind == "get_available_models":
         out({"id": rid, "type": "response",
              "command": "get_available_models", "success": True,
@@ -61,6 +66,12 @@ for line in sys.stdin:
     elif kind == "prompt":
         out({"id": rid, "type": "response", "command": "prompt",
              "success": True, "data": {"disposition": "started"}})
+        messages.append({"id": "u-1", "role": "user", "timestamp": 1,
+                         "content": [{"type": "text",
+                                      "text": record.get("message", "")}]})
+        messages.append({"id": "a-1", "role": "assistant", "timestamp": 2,
+                         "content": [{"type": "text",
+                                      "text": "Hello\u2028world"}]})
         out({"type": "agent_start"})
         out({"type": "message_update",
              "assistantMessageEvent": {"type": "text_delta",
@@ -80,6 +91,11 @@ for line in sys.stdin:
         out({"id": rid, "type": "response", "command": "abort",
              "success": True, "data": {"aborted": True}})
         out({"type": "agent_settled", "aborted": True})
+    elif kind == "new_session":
+        session_id = "s-2"
+        messages = []
+        out({"id": rid, "type": "response", "command": "new_session",
+             "success": True, "data": {}})
     elif kind == "boom":
         out({"id": rid, "type": "response", "command": "boom",
              "success": False, "error": "model not found: nope/nope"})
@@ -193,6 +209,44 @@ class PiAgentTests(unittest.IsolatedAsyncioTestCase):
             "GET", "/api/pi/thread", {"project_id": self.project.id}, b"")
         self.assertEqual(status, 200, payload)
         self.assertEqual(payload["data"]["data"]["messages"], [])
+
+    async def test_new_session_resets_thread_and_session_state(self) -> None:
+        """`new_session` is forwarded and the next state/thread are fresh."""
+        status, payload = await self._prompt()
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(await _wait_for(lambda: self._events("pi.settled")))
+
+        status, payload = await self.api.handle(
+            "GET", "/api/pi/state", {"project_id": self.project.id}, b"")
+        self.assertEqual(payload["data"]["data"]["sessionId"], "s-1")
+        self.assertEqual(payload["data"]["data"]["messageCount"], 2)
+
+        status, payload = await self.api.handle(
+            "POST", "/api/pi/command", {},
+            self._body({"project_id": self.project.id,
+                        "command": {"type": "new_session"}}))
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["data"]["command"], "new_session")
+
+        status, payload = await self.api.handle(
+            "GET", "/api/pi/state", {"project_id": self.project.id}, b"")
+        self.assertEqual(payload["data"]["data"]["sessionId"], "s-2")
+        self.assertEqual(payload["data"]["data"]["messageCount"], 0)
+        status, payload = await self.api.handle(
+            "GET", "/api/pi/thread", {"project_id": self.project.id}, b"")
+        self.assertEqual(payload["data"]["data"]["messages"], [])
+
+    async def test_new_session_works_before_the_first_prompt(self) -> None:
+        """The header button also works on a project whose pi is not spawned."""
+        status, payload = await self.api.handle(
+            "POST", "/api/pi/command", {},
+            self._body({"project_id": self.project.id,
+                        "command": {"type": "new_session"}}))
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["data"]["command"], "new_session")
+        status, payload = await self.api.handle(
+            "GET", "/api/pi/state", {"project_id": self.project.id}, b"")
+        self.assertEqual(payload["data"]["data"]["sessionId"], "s-2")
 
     async def test_failed_command_maps_to_400(self) -> None:
         status, payload = await self.api.handle(

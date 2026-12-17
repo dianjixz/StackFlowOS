@@ -44,7 +44,9 @@ import {
   ArrowPathIcon,
   CommandLineIcon,
   NoSymbolIcon,
+  PlusIcon,
   SparklesIcon,
+  StopIcon,
 } from '@heroicons/react/24/outline';
 import { t } from '../../i18n';
 import { useStore, type Project, type SfoState } from '../../state/store';
@@ -84,7 +86,10 @@ const MessageRow = memo(function MessageRow({ message }: { message: PiMessage })
         )}
       >
         {message.thinking ? (
-          <Text size="sm" color="secondary" maxLines={6}>{message.thinking}</Text>
+          <VStack gap={0.5}>
+            <Text type="label" size="xsm" color="secondary">{t('pi.thinking')}</Text>
+            <Text size="sm" color="secondary" maxLines={6}>{message.thinking}</Text>
+          </VStack>
         ) : null}
         {message.text
           ? <Markdown density="compact">{message.text}</Markdown>
@@ -208,9 +213,33 @@ function ProcessCard({ projectId, status }: {
 /* session                                                             */
 /* ------------------------------------------------------------------ */
 
-function PiSessionView({ projectId }: { projectId: string }): ReactNode {
-  const projects = useStore(selProjects);
-  const project = projects.find((item) => item.id === projectId) || null;
+function PiProjectMissing({ projectId }: { projectId: string }): ReactNode {
+  return (
+    <VStack gap={3} padding={4}>
+      <HStack gap={2} align="center">
+        <Button
+          label={t('pi.back')}
+          variant="ghost"
+          size="sm"
+          icon={<ArrowLeftIcon width={16} height={16} />}
+          onClick={() => navigate('pi')}
+        />
+        <Heading level={2}>{projectId}</Heading>
+      </HStack>
+      <Card padding={4}>
+        <EmptyState
+          icon={<CommandLineIcon width={40} height={40} />}
+          title={t('pi.projects.missing')}
+          description={t('pi.projects.text')}
+          headingLevel={3}
+          actions={<Button label={t('pi.projects.title')} variant="secondary" onClick={() => navigate('pi')} />}
+        />
+      </Card>
+    </VStack>
+  );
+}
+
+function PiSessionLive({ projectId, project }: { projectId: string; project: Project }): ReactNode {
   const canWrite = useCanWrite();
   const pi = usePiSession(projectId);
   const [composerValue, setComposerValue] = useState('');
@@ -270,11 +299,29 @@ function PiSessionView({ projectId }: { projectId: string }): ReactNode {
             />
           ) : null}
           <Button
+            label={t('pi.action.new_session')}
+            variant="primary"
+            size="sm"
+            icon={<PlusIcon width={16} height={16} />}
+            isLoading={pi.resetting}
+            isDisabled={!canWrite || pi.busy || pi.loading || pi.unsupported || pi.disabled || pi.cliMissing}
+            tooltip={pi.busy ? t('pi.new_session.busy') : undefined}
+            onClick={() => { void pi.newSession(); }}
+          />
+          <Button
             label={t('pi.action.compact')}
             variant="secondary"
             size="sm"
             icon={<SparklesIcon width={16} height={16} />}
             onClick={() => { void pi.compact(); }}
+          />
+          <Button
+            label={t('pi.action.abort')}
+            variant="ghost"
+            size="sm"
+            icon={<StopIcon width={16} height={16} />}
+            isDisabled={!canWrite || !pi.busy || pi.resetting}
+            onClick={() => { void pi.abort(); }}
           />
           <Button
             label={t('pi.action.refresh')}
@@ -296,24 +343,37 @@ function PiSessionView({ projectId }: { projectId: string }): ReactNode {
     </VStack>
   );
 
-  if (pi.unsupported || pi.disabled) {
+  if (pi.unsupported || pi.disabled || pi.cliMissing) {
     return (
       <VStack gap={3} padding={4}>
         {header}
-        <Banner
-          status="info"
-          container="section"
-          title={t('pi.unsupported.title')}
-          description={t('pi.unsupported.text')}
-        />
+        {pi.cliMissing ? (
+          <Banner
+            status="error"
+            container="section"
+            title={t('pi.cli.missing')}
+            description={t('pi.unsupported.text')}
+          />
+        ) : (
+          <Banner
+            status="info"
+            container="section"
+            title={t('pi.unsupported.title')}
+            description={t('pi.unsupported.text')}
+          />
+        )}
       </VStack>
     );
   }
 
+  const pendingUi = pi.uiRequests.length;
+  const hasDraft = Boolean(pi.draft.text || pi.draft.thinking || pi.draft.tools.length);
+
   const composer = canWrite ? (
     <VStack gap={2}>
-      {pi.uiRequests.length ? (
+      {pendingUi ? (
         <VStack gap={2}>
+          <Text type="label" weight="semibold">{t('pi.ui.pending', { n: pendingUi })}</Text>
           {pi.uiRequests.map((pending) => (
             <UiRequestCard
               key={pending.requestId}
@@ -334,11 +394,17 @@ function PiSessionView({ projectId }: { projectId: string }): ReactNode {
         onStop={() => { void pi.abort(); }}
         isStopShown={pi.busy}
         placeholder={pi.busy ? t('pi.placeholder_busy') : t('pi.placeholder')}
-        isDisabled={pi.sending || pi.loading}
+        isDisabled={pi.sending || pi.loading || pi.resetting}
         status={pi.sse === 'reconnecting'
           ? { type: 'warning', message: t('pi.reconnecting') }
           : undefined}
-        footerActions={<Text size="xsm" color="secondary">{t('pi.warning.title')}</Text>}
+        footerActions={(
+          <HStack gap={2} align="center" wrap="wrap">
+            {pi.busy ? <Badge label={t('pi.steer')} variant="info" /> : null}
+            {pi.sending ? <Text size="xsm" color="secondary">{t('pi.sending')}</Text> : null}
+            <Text size="xsm" color="secondary">{t('pi.warning.title')}</Text>
+          </HStack>
+        )}
       />
     </VStack>
   ) : (
@@ -358,11 +424,22 @@ function PiSessionView({ projectId }: { projectId: string }): ReactNode {
         <Text color="secondary">{t('pi.loading')}</Text>
       </VStack>
     );
+  } else if (!pi.busy && !hasDraft && pi.messages.length === 0 && !pi.error) {
+    log = (
+      <VStack gap={3} align="center" padding={8}>
+        <EmptyState
+          icon={<CommandLineIcon width={40} height={40} />}
+          title={t('pi.empty.title')}
+          description={t('pi.empty.text')}
+          headingLevel={3}
+        />
+      </VStack>
+    );
   } else {
     log = (
       <ChatMessageList gap={3} isStreaming={pi.busy}>
         {history}
-        {pi.draft.text || pi.draft.thinking || pi.draft.tools.length ? (
+        {hasDraft ? (
           <ChatMessage
             sender="assistant"
             avatar={<Avatar name={t('pi.title')} size="sm" />}
@@ -373,7 +450,12 @@ function PiSessionView({ projectId }: { projectId: string }): ReactNode {
               metadata={<ChatMessageMetadata footer={t('chat.stream.live')} />}
             >
               {pi.draft.thinking
-                ? <Text size="sm" color="secondary" maxLines={6}>{pi.draft.thinking}</Text>
+                ? (
+                  <VStack gap={0.5}>
+                    <Text type="label" size="xsm" color="secondary">{t('pi.thinking')}</Text>
+                    <Text size="sm" color="secondary" maxLines={6}>{pi.draft.thinking}</Text>
+                  </VStack>
+                )
                 : null}
               {pi.draft.text
                 ? <Markdown density="compact">{clip(pi.draft.text, 24000)}</Markdown>
@@ -381,7 +463,7 @@ function PiSessionView({ projectId }: { projectId: string }): ReactNode {
             </ChatMessageBubble>
           </ChatMessage>
         ) : null}
-        {pi.busy && !pi.draft.text && !pi.draft.tools.length ? (
+        {pi.busy && !hasDraft ? (
           <ChatMessage
             sender="assistant"
             avatar={<Avatar name={t('pi.title')} size="sm" />}
@@ -455,5 +537,14 @@ function PiSessionView({ projectId }: { projectId: string }): ReactNode {
 }
 
 export default function PiScreen({ id }: ScreenProps): ReactNode {
-  return id ? <PiSessionView projectId={id} /> : <PiProjectPicker />;
+  return id ? <PiSessionRoute projectId={id} /> : <PiProjectPicker />;
+}
+
+function PiSessionRoute({ projectId }: { projectId: string }): ReactNode {
+  const projects = useStore(selProjects);
+  const project = projects.find((item) => item.id === projectId) || null;
+  if (!project || String(project.status || '') === 'archived') {
+    return <PiProjectMissing projectId={projectId} />;
+  }
+  return <PiSessionLive projectId={projectId} project={project} />;
 }
