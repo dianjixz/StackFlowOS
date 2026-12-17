@@ -125,12 +125,18 @@ export function usePiSession(projectId: string): PiSessionApi {
     if (existing?.projectId === requestedProject && existing.epoch === epoch) return existing.promise;
     const promise = (async (): Promise<void> => {
       try {
-        const [state, thread, modelList, runtime] = await Promise.all([
+        // `/api/pi/state` is the request that acquires/spawns the pi process.
+        // `/api/pi/status` must not race it in the same Promise.all: on the
+        // first open the process table could still be empty, so the sidebar
+        // claimed "not started yet" even though the child was already alive.
+        const [state, thread, modelList] = await Promise.all([
           request<PiResponse>(`/api/pi/state${qs(requestedProject)}`),
           request<PiResponse<{ messages?: unknown }>>(`/api/pi/thread${qs(requestedProject)}`),
           request<PiResponse<{ models?: unknown }>>(`/api/pi/models${qs(requestedProject)}`),
-          request<PiStatus>('/api/pi/status'),
         ]);
+        // Only after the state/thread/models batch resolved is the runtime
+        // guaranteed to have (or to have tried to) spawn the process.
+        const runtime = await request<PiStatus>('/api/pi/status');
         if (activeProject.current !== requestedProject || sessionEpoch.current !== epoch) return;
         const stateData = (state.data || {}) as Record<string, unknown>;
         setSession(stateData);

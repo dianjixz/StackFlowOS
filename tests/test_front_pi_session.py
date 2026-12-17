@@ -15,7 +15,9 @@ These tests pin, by reading the TypeScript sources the same way
 * stale refreshes/events from the replaced session are fenced off instead of
   repainting the fresh thread;
 * every pi dictionary key is actually consumed by the pi screen, and the shell
-  keys (``nav.pi`` / ``app.sub.pi``) live in ``i18n/extra.ts``.
+  keys (``nav.pi`` / ``app.sub.pi``) live in ``i18n/extra.ts``;
+* ``/api/pi/status`` is read only after ``/api/pi/state`` (which spawns pi),
+  so the first open shows the real process/PID instead of "not started yet".
 """
 
 from __future__ import annotations
@@ -125,6 +127,36 @@ class PiNewSessionTest(unittest.TestCase):
         catch = block[block.index("catch (err)"):]
         self.assertIn("toastError(err)", catch)
         self.assertNotIn("setMessages([])", catch)
+
+    def test_runtime_status_is_read_after_state_spawns_the_process(self) -> None:
+        """Opening the screen must not race ``/api/pi/status`` against the spawn.
+
+        ``GET /api/pi/state`` is what acquires the pi process.  Reading the
+        process table in the same ``Promise.all`` returned before the child was
+        spawned, so the sidebar showed "not started yet" even though pi was
+        already alive; a manual refresh was needed to see the PID.
+        """
+        refresh = self.refresh
+        batch_start = refresh.index("await Promise.all([")
+        batch_end = refresh.index("]);", batch_start)
+        first_batch = refresh[batch_start:batch_end]
+        self.assertIn("/api/pi/state", first_batch)
+        self.assertIn("/api/pi/thread", first_batch)
+        self.assertIn("/api/pi/models", first_batch)
+        self.assertNotIn(
+            "/api/pi/status",
+            first_batch,
+            "/api/pi/status must not race the state request that spawns pi",
+        )
+
+        runtime_at = refresh.index("request<PiStatus>('/api/pi/status')")
+        self.assertGreater(
+            runtime_at,
+            batch_end,
+            "runtime status must be fetched after the spawn-triggering batch",
+        )
+        self.assertLess(runtime_at, refresh.index("setStatus(runtime)"))
+        self.assertIn("const runtime = await request<PiStatus>('/api/pi/status');", refresh)
 
     def test_new_session_fences_off_the_old_session(self) -> None:
         block = self.new_session

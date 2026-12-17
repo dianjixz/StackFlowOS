@@ -9,7 +9,9 @@ about HTTP or events; it owns exactly four things:
 * correlating commands with their ``response`` record by ``id``,
 * lifecycle: readiness handshake, command timeouts, graceful stdin-EOF
   shutdown, crash detection, idle reaping, and session resume (a respawn
-  reopens the newest ``.jsonl`` in the project's session dir).
+  reopens the session recorded in ``active-session.json`` -- including a new
+  empty session that pi has not written to disk yet -- and falls back to the
+  newest non-empty ``.jsonl`` when no marker exists).
 
 Posture A (operator-owned terminal): the pi process runs its own tools.  SFO
 audits every tool execution (see :mod:`stackflowos.pi_agent.bridge`) but does
@@ -24,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import time
 import uuid
@@ -39,6 +42,22 @@ MAX_RECORD_BYTES = 16 * 1024 * 1024
 
 #: How many stderr lines to keep for diagnostics (never parsed as protocol).
 STDERR_KEEP = 40
+
+#: Marker inside ``<session_dir>`` naming the session a respawn must reopen.
+#: pi only reads ``*.jsonl`` from ``--session-dir``, so this sidecar never
+#: looks like a session file to pi.
+ACTIVE_SESSION_FILE = "active-session.json"
+
+#: pi's ``--session-id`` accepts letters, digits, '.', '_' and '-', and the id
+#: must start and end with a letter or digit (docs/cli.md).  Bounded to keep a
+#: corrupt marker from turning into an absurd argv value.
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,126}[A-Za-z0-9])?$")
+
+#: RPC commands that can change the active session.  A non-cancelled success
+#: refreshes the marker via a follow-up ``get_state``.
+_SESSION_SWITCH_COMMANDS = frozenset({
+    "new_session", "switch_session", "fork", "clone",
+})
 
 RecordHandler = Callable[[str, dict], Any]
 
@@ -344,6 +363,90 @@ class PiRuntime:
         base = Path(getattr(paths, "state_dir", Path(".stackflowos")))
         return base / "pi" / str(project_id)
 
+    def _active_session_path(self, project_id: str) -> Path:
+        return self._session_dir(project_id) / ACTIVE_SESSION_FILE
+
+    def _read_active_session(self, project_id: str) -> dict[str, str] | None:
+        """Read the active-session marker, or ``None`` when absent/unusable."""
+        path = self._active_session_path(project_id)
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return None
+        except UnicodeDecodeError:
+            self.log.warning(
+                "pi active-session marker %s is not valid UTF-8; clearing it "
+                "and falling back to the latest session file", path)
+            self._forget_active_session(project_id)
+            return None
+        except OSError:
+            self.log.warning("could not read pi active-session marker %s",
+                             path, exc_info=True)
+            return None
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = None
+        session_id = ""
+        session_file = ""
+        if isinstance(data, dict):
+            session_id = str(data.get("sessionId") or "").strip()
+            session_file = str(data.get("sessionFile") or "").strip()
+        if not _SESSION_ID_RE.match(session_id):
+            self.log.warning(
+                "pi active-session marker %s is corrupt or has an invalid "
+                "sessionId; clearing it and falling back to the latest session "
+                "file", path)
+            self._forget_active_session(project_id)
+            return None
+        return {"sessionId": session_id, "sessionFile": session_file}
+
+    def _forget_active_session(self, project_id: str) -> None:
+        try:
+            self._active_session_path(project_id).unlink(missing_ok=True)
+        except OSError:
+            self.log.warning("could not clear pi active-session marker for %s",
+                             project_id, exc_info=True)
+
+    def _write_active_session(self, project_id: str, state: dict) -> bool:
+        """Atomically persist the session a respawn should reopen.
+
+        A failure here must never fail the RPC command that triggered it: the
+        previous marker (or the legacy newest-file fallback) stays in effect.
+        """
+        session_id = str(state.get("sessionId") or "").strip()
+        if not _SESSION_ID_RE.match(session_id):
+            self.log.warning(
+                "pi get_state for %s returned no usable sessionId; keeping the "
+                "previous active-session marker", project_id)
+            return False
+        payload = {
+            "sessionId": session_id,
+            "sessionFile": str(state.get("sessionFile") or ""),
+            "saved_at": int(time.time() * 1000),
+        }
+        directory = self._session_dir(project_id)
+        tmp: Path | None = None
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            tmp = directory / f".{ACTIVE_SESSION_FILE}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, self._active_session_path(project_id))
+            return True
+        except OSError:
+            self.log.warning("could not persist pi active session for %s",
+                             project_id, exc_info=True)
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return False
+
     def _resume_target(self, project_id: str) -> Path | None:
         """Newest persisted session in this project's session dir, if any.
 
@@ -353,6 +456,10 @@ class PiRuntime:
         which is what made the screen look like "refresh and the history is
         gone".  Reopening the last file keeps the process table a cache and the
         session file the source of truth.
+
+        This is the legacy fallback used when no ``active-session.json`` marker
+        exists (or the marker is unusable); the marker additionally preserves an
+        empty ``new_session`` that pi has not written to disk yet.
         """
         directory = self._session_dir(project_id)
         try:
@@ -366,14 +473,19 @@ class PiRuntime:
             return None
 
     def _spawn_command(self, project_id: str, *,
-                       resume: Path | None = None) -> list[str]:
+                       resume: Path | None = None,
+                       active: dict[str, str] | None = None) -> list[str]:
         cfg = self.cfg
         command = self.command_argv()
         command += ["--mode", "rpc"]
         session_dir = self._session_dir(project_id)
         session_dir.mkdir(parents=True, exist_ok=True)
         command += ["--session-dir", str(session_dir)]
-        if resume is not None:
+        if active is not None:
+            # pi rejects --session-id combined with --session; the marker wins
+            # and opens the existing file or creates the empty session by id.
+            command += ["--session-id", str(active["sessionId"])]
+        elif resume is not None:
             command += ["--session", str(resume)]
         provider = str(getattr(cfg, "provider", "") or "").strip()
         model = str(getattr(cfg, "model", "") or "").strip()
@@ -408,27 +520,58 @@ class PiRuntime:
             if not workspace.is_dir():
                 raise NotFound(f"project workspace not found: {workspace}")
             env = {str(k): str(v) for k, v in (getattr(cfg, "env", None) or {}).items()}
+            active = self._read_active_session(project_id)
             resume = self._resume_target(project_id)
+            resumed_from: Path | None = None
+            if active is not None:
+                marker_file = str(active.get("sessionFile") or "")
+                resumed_from = Path(marker_file) if marker_file else None
+            elif resume is not None:
+                resumed_from = resume
             process = PiProcess(project_id,
-                                self._spawn_command(project_id, resume=resume),
+                                self._spawn_command(project_id, resume=resume,
+                                                    active=active),
                                 workspace, env, self.on_record, logger=self.log,
-                                resumed_from=resume)
+                                resumed_from=resumed_from)
             timeout = float(getattr(cfg, "startup_timeout_s", 20.0) or 20.0)
             try:
                 await process.start(timeout=timeout)
-            except Exception:
-                if resume is None:
+            except Exception as exc:
+                if active is not None:
+                    # The marker's session could not be opened/created (corrupt
+                    # file, removed or incompatible id).  Drop the marker and
+                    # start a fresh session instead of resurrecting an older
+                    # .jsonl or bricking the screen; old files are never deleted.
+                    self.log.warning(
+                        "pi rpc could not open active session %s for %s; "
+                        "clearing the marker and starting a fresh session",
+                        active.get("sessionId"), project_id, exc_info=True)
+                    fallback = PiProcess(project_id,
+                                         self._spawn_command(project_id),
+                                         workspace, env, self.on_record,
+                                         logger=self.log)
+                    try:
+                        await fallback.start(timeout=timeout)
+                    except Exception:
+                        # Even a clean spawn failed (e.g. executable missing):
+                        # keep the marker for the next attempt.
+                        raise exc
+                    self._forget_active_session(project_id)
+                    process = fallback
+                elif resume is None:
                     raise
-                # One unreadable/foreign session file must not brick the whole
-                # project screen: log it and come up with a fresh session.
-                self.log.warning("pi rpc could not resume %s for %s; starting "
-                                 "a fresh session", resume, project_id,
-                                 exc_info=True)
-                process = PiProcess(project_id,
-                                    self._spawn_command(project_id),
-                                    workspace, env, self.on_record,
-                                    logger=self.log)
-                await process.start(timeout=timeout)
+                else:
+                    # One unreadable/foreign session file must not brick the
+                    # whole project screen: log it and come up with a fresh
+                    # session.
+                    self.log.warning("pi rpc could not resume %s for %s; "
+                                     "starting a fresh session", resume,
+                                     project_id, exc_info=True)
+                    process = PiProcess(project_id,
+                                        self._spawn_command(project_id),
+                                        workspace, env, self.on_record,
+                                        logger=self.log)
+                    await process.start(timeout=timeout)
             self._procs[project_id] = process
             self.log.info("pi rpc started for %s (pid=%s, resumed_from=%s)",
                           project_id, process.pid,
@@ -445,6 +588,53 @@ class PiRuntime:
         await evicted.close(grace=2.0)
         self._procs.pop(evicted.project_id, None)
 
+    async def _remember_active_session(self, project_id: str,
+                                       process: PiProcess,
+                                       *, timeout: float) -> None:
+        """Ask pi for the new session id after a session switch and persist it.
+
+        A failed follow-up ``get_state`` keeps the previous marker and never
+        fails the command that triggered the switch.
+        """
+        try:
+            state = await process.send({"type": "get_state"},
+                                       timeout=max(0.1, min(timeout, 10.0)))
+        except Exception:
+            self.log.warning(
+                "pi get_state after a session switch failed for %s; keeping the "
+                "previous active-session marker", project_id, exc_info=True)
+            return
+        if state.get("success") is False:
+            self.log.warning(
+                "pi get_state after a session switch failed for %s: %s",
+                project_id, state.get("error") or "unknown error")
+            return
+        data = state.get("data")
+        if isinstance(data, dict):
+            self._write_active_session(project_id, data)
+        else:
+            self.log.warning(
+                "pi get_state for %s returned no state after a session switch; "
+                "keeping the previous marker", project_id)
+
+    async def _track_active_session(self, project_id: str, process: PiProcess,
+                                    command: dict, response: dict,
+                                    *, timeout: float) -> None:
+        kind = str(command.get("type") or "")
+        if kind == "get_state":
+            data = response.get("data")
+            if isinstance(data, dict):
+                self._write_active_session(project_id, data)
+            return
+        if kind not in _SESSION_SWITCH_COMMANDS:
+            return
+        data = response.get("data")
+        if isinstance(data, dict) and data.get("cancelled"):
+            # An extension vetoed the switch: the previous session stays active,
+            # so the marker must not move.
+            return
+        await self._remember_active_session(project_id, process, timeout=timeout)
+
     async def command(self, project_id: str, workspace: Path, command: dict,
                       *, timeout: float | None = None) -> dict:
         process = await self.acquire(project_id, workspace)
@@ -456,6 +646,8 @@ class PiRuntime:
             raise BadRequest(
                 f"pi {response.get('command') or command.get('type')} failed: "
                 f"{response.get('error') or 'unknown error'}")
+        await self._track_active_session(project_id, process, command, response,
+                                         timeout=wait)
         return response
 
     async def send_raw(self, project_id: str, workspace: Path,
@@ -537,4 +729,4 @@ class PiRuntime:
         }
 
 
-__all__ = ["PiProcess", "PiRuntime", "MAX_RECORD_BYTES"]
+__all__ = ["ACTIVE_SESSION_FILE", "PiProcess", "PiRuntime", "MAX_RECORD_BYTES"]

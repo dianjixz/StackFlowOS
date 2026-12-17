@@ -20,7 +20,7 @@ from unittest import mock
 from stackflowos.app import App
 from stackflowos.config import Config, ConfigError, default_root
 from stackflowos.errors import Unavailable
-from stackflowos.pi_agent.runtime import PiProcess
+from stackflowos.pi_agent.runtime import ACTIVE_SESSION_FILE, PiProcess, PiRuntime
 from stackflowos.projects.onboarding import workspace_path
 from stackflowos.web.api import WebAPI
 
@@ -41,8 +41,37 @@ def out(record, ending="\n"):
     sys.stdout.flush()
 
 
+args = sys.argv[1:]
 session_id = "s-1"
+session_dir = ""
+for index, arg in enumerate(args):
+    if arg == "--session-id" and index + 1 < len(args):
+        session_id = args[index + 1]
+    elif arg == "--session-dir" and index + 1 < len(args):
+        session_dir = args[index + 1]
+
+# A marker pointing at a session pi cannot open: exit before the handshake so
+# the runtime must clear the marker and fall back to a fresh session.
+if session_id.startswith("broken"):
+    sys.exit(1)
+
+session_counter = 1
+if session_id.startswith("s-"):
+    try:
+        session_counter = int(session_id[2:])
+    except ValueError:
+        pass
 messages = []
+fail_next_state = False
+
+
+def state_payload():
+    session_file = ""
+    if session_dir:
+        session_file = os.path.join(
+            session_dir, f"2026-01-01T00-00-00-000Z_{session_id}.jsonl")
+    return {"sessionId": session_id, "cwd": "/tmp", "model": "mock",
+            "messageCount": len(messages), "sessionFile": session_file}
 
 
 for line in sys.stdin:
@@ -52,10 +81,13 @@ for line in sys.stdin:
     kind = record.get("type")
     rid = record.get("id")
     if kind == "get_state":
-        out({"id": rid, "type": "response", "command": "get_state",
-             "success": True,
-             "data": {"sessionId": session_id, "cwd": "/tmp",
-                      "model": "mock", "messageCount": len(messages)}})
+        if fail_next_state:
+            fail_next_state = False
+            out({"id": rid, "type": "response", "command": "get_state",
+                 "success": False, "error": "state unavailable"})
+        else:
+            out({"id": rid, "type": "response", "command": "get_state",
+                 "success": True, "data": state_payload()})
     elif kind == "get_messages":
         out({"id": rid, "type": "response", "command": "get_messages",
              "success": True, "data": {"messages": messages}})
@@ -92,10 +124,25 @@ for line in sys.stdin:
              "success": True, "data": {"aborted": True}})
         out({"type": "agent_settled", "aborted": True})
     elif kind == "new_session":
-        session_id = "s-2"
-        messages = []
-        out({"id": rid, "type": "response", "command": "new_session",
-             "success": True, "data": {}})
+        if record.get("simulateCancel"):
+            out({"id": rid, "type": "response", "command": "new_session",
+                 "success": True, "data": {"cancelled": True}})
+        else:
+            session_counter += 1
+            session_id = f"s-{session_counter}"
+            messages = []
+            if record.get("failStateAfter"):
+                fail_next_state = True
+            out({"id": rid, "type": "response", "command": "new_session",
+                 "success": True, "data": {"cancelled": False}})
+    elif kind in ("switch_session", "fork", "clone"):
+        cancelled = bool(record.get("simulateCancel"))
+        if not cancelled:
+            session_counter += 1
+            session_id = f"s-{session_counter}"
+            messages = []
+        out({"id": rid, "type": "response", "command": kind,
+             "success": True, "data": {"cancelled": cancelled}})
     elif kind == "boom":
         out({"id": rid, "type": "response", "command": "boom",
              "success": False, "error": "model not found: nope/nope"})
@@ -161,6 +208,42 @@ class PiAgentTests(unittest.IsolatedAsyncioTestCase):
             "POST", "/api/pi/command", {},
             self._body({"project_id": self.project.id,
                         "command": {"type": "prompt", "message": "hi"}}))
+
+    async def _command(self, command: dict,
+                       project_id: str | None = None) -> tuple[int, dict]:
+        return await self.api.handle(
+            "POST", "/api/pi/command", {},
+            self._body({"project_id": project_id or self.project.id,
+                        "command": command}))
+
+    async def _new_session(self, project_id: str | None = None,
+                           **extra: object) -> tuple[int, dict]:
+        return await self._command({"type": "new_session", **extra}, project_id)
+
+    def _session_dir(self, project_id: str | None = None) -> Path:
+        return self.runtime._session_dir(project_id or self.project.id)
+
+    def _marker_path(self, project_id: str | None = None) -> Path:
+        return self._session_dir(project_id) / ACTIVE_SESSION_FILE
+
+    def _write_marker(self, payload: dict,
+                      project_id: str | None = None) -> Path:
+        path = self._marker_path(project_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+    def _read_marker(self, project_id: str | None = None) -> dict:
+        return json.loads(self._marker_path(project_id).read_text(encoding="utf-8"))
+
+    async def _simulate_hub_restart(self) -> PiRuntime:
+        """Swap in a brand-new PiRuntime so only on-disk state survives."""
+        await self.runtime.stop_all()
+        fresh = PiRuntime(self.app, self.extension._on_record,
+                          logger=self.extension.log)
+        self.extension.runtime = fresh
+        self.runtime = fresh
+        return fresh
 
     # -- tests ------------------------------------------------------------
     async def test_prompt_streams_deltas_and_audits_tools(self) -> None:
@@ -331,6 +414,7 @@ class PiAgentTests(unittest.IsolatedAsyncioTestCase):
         process = await self.runtime.acquire(
             self.project.id, workspace_path(self.project))
         self.assertEqual(process.resumed_from, newer)
+        self.assertNotIn("--session-id", process.command)
         self.assertIn("--session", process.command)
         self.assertEqual(process.command[process.command.index("--session") + 1],
                          str(newer))
@@ -341,6 +425,7 @@ class PiAgentTests(unittest.IsolatedAsyncioTestCase):
             self.project.id, workspace_path(self.project))
         self.assertIsNone(process.resumed_from)
         self.assertNotIn("--session", process.command)
+        self.assertNotIn("--session-id", process.command)
 
     async def test_a_bad_session_file_falls_back_to_a_fresh_one(self) -> None:
         session_dir = self.runtime._session_dir(self.project.id)
@@ -364,6 +449,201 @@ class PiAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(seen[-1])
         self.assertIsNone(process.resumed_from)
         self.assertTrue(process.alive)
+
+    # -- active-session marker (cross-restart new_session continuity) -------
+    async def test_new_session_marker_keeps_empty_session_across_restart(self) -> None:
+        """A fresh ``new_session`` survives a hub restart, not the old thread.
+
+        pi only writes the new session's ``.jsonl`` after the first prompt; the
+        marker lets ``--session-id`` reopen that same empty session instead of
+        ``_resume_target`` falling back to the previous non-empty conversation.
+        """
+        session_dir = self._session_dir()
+        session_dir.mkdir(parents=True, exist_ok=True)
+        old = session_dir / "2026-12-01T00-00-00-000Z_old-conv.jsonl"
+        old_text = ('{"type": "session", "version": 3, "id": "old-conv"}\n'
+                    '{"type": "message", "id": "m1"}\n')
+        old.write_text(old_text, encoding="utf-8")
+        os.utime(old, (1_000, 1_000))
+
+        status, payload = await self._new_session()
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["data"]["command"], "new_session")
+        self.assertEqual(payload["data"]["data"], {"cancelled": False})
+
+        marker = self._marker_path()
+        self.assertTrue(marker.is_file(), "new_session must persist the marker")
+        data = self._read_marker()
+        self.assertEqual(data["sessionId"], "s-2")
+        self.assertTrue(str(data["sessionFile"]).endswith("_s-2.jsonl"))
+        self.assertIsInstance(data["saved_at"], int)
+        self.assertGreater(data["saved_at"], 0)
+        self.assertEqual(old.read_text(encoding="utf-8"), old_text)
+
+        # Simulate a hub restart: only the state dir (and marker) survives.
+        await self._simulate_hub_restart()
+        status, payload = await self.api.handle(
+            "GET", "/api/pi/state", {"project_id": self.project.id}, b"")
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["data"]["data"]["sessionId"], "s-2")
+        self.assertEqual(payload["data"]["data"]["messageCount"], 0)
+
+        process = self.runtime.get(self.project.id)
+        self.assertIsNotNone(process)
+        assert process is not None
+        self.assertIn("--session-id", process.command)
+        self.assertEqual(process.command[process.command.index("--session-id") + 1],
+                         "s-2")
+        # pi rejects --session-id combined with --session.
+        self.assertNotIn("--session", process.command)
+        self.assertEqual(process.resumed_from, Path(data["sessionFile"]))
+        status, payload = await self.api.handle(
+            "GET", "/api/pi/thread", {"project_id": self.project.id}, b"")
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["data"]["data"]["messages"], [])
+        # The previous conversation file is preserved, never deleted.
+        self.assertTrue(old.is_file())
+        self.assertEqual(old.read_text(encoding="utf-8"), old_text)
+
+    async def test_new_session_cancelled_does_not_move_marker(self) -> None:
+        status, payload = await self._new_session()
+        self.assertEqual(status, 200, payload)
+        before = self._marker_path().read_text(encoding="utf-8")
+        self.assertEqual(self._read_marker()["sessionId"], "s-2")
+
+        status, payload = await self._new_session(simulateCancel=True)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["data"]["data"], {"cancelled": True})
+        # The extension vetoed the switch: the previous session is still active.
+        self.assertEqual(self._marker_path().read_text(encoding="utf-8"), before)
+        self.assertEqual(self._read_marker()["sessionId"], "s-2")
+
+    async def test_session_switch_updates_marker(self) -> None:
+        status, payload = await self._new_session()
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(self._read_marker()["sessionId"], "s-2")
+
+        status, payload = await self._command({
+            "type": "switch_session",
+            "sessionPath": str(self._session_dir() / "other.jsonl"),
+        })
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["data"]["data"], {"cancelled": False})
+        self.assertEqual(self._read_marker()["sessionId"], "s-3")
+
+    async def test_state_failure_after_switch_keeps_previous_marker(self) -> None:
+        status, payload = await self._new_session()
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(self._read_marker()["sessionId"], "s-2")
+
+        # pi accepts new_session, but the follow-up get_state fails: the command
+        # still succeeds and the previous marker is kept, not corrupted.
+        status, payload = await self._new_session(failStateAfter=True)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(self._read_marker()["sessionId"], "s-2")
+
+    async def test_corrupt_or_invalid_marker_falls_back_to_latest_session(self) -> None:
+        session_dir = self._session_dir()
+        session_dir.mkdir(parents=True, exist_ok=True)
+        older = session_dir / "2026-11-01T00-00-00-000Z_old.jsonl"
+        older.write_text('{"type": "session"}\n', encoding="utf-8")
+        newer = session_dir / "2026-11-02T00-00-00-000Z_new.jsonl"
+        newer.write_text('{"type": "session"}\n', encoding="utf-8")
+        os.utime(older, (1_000, 1_000))
+        os.utime(newer, (2_000, 2_000))
+
+        marker = self._marker_path()
+        marker.write_text("{not json", encoding="utf-8")
+        process = await self.runtime.acquire(
+            self.project.id, workspace_path(self.project))
+        self.assertNotIn("--session-id", process.command)
+        self.assertIn("--session", process.command)
+        self.assertEqual(process.resumed_from, newer)
+        self.assertFalse(marker.exists(), "a corrupt marker must be cleared")
+
+        await self.runtime.stop(self.project.id)
+        self._write_marker({"sessionId": "../evil", "sessionFile": "",
+                            "saved_at": 1})
+        process = await self.runtime.acquire(
+            self.project.id, workspace_path(self.project))
+        self.assertNotIn("--session-id", process.command)
+        self.assertIn("--session", process.command)
+        self.assertEqual(process.resumed_from, newer)
+        self.assertFalse(marker.exists(), "an invalid marker id must be cleared")
+
+        await self.runtime.stop(self.project.id)
+        marker.write_bytes(b"\xff\xfe\x00not utf-8")
+        process = await self.runtime.acquire(
+            self.project.id, workspace_path(self.project))
+        self.assertNotIn("--session-id", process.command)
+        self.assertIn("--session", process.command)
+        self.assertEqual(process.resumed_from, newer)
+        self.assertFalse(marker.exists(), "an undecodable marker must be cleared")
+
+        await self.runtime.stop(self.project.id)
+        process = await self.runtime.acquire(
+            self.project.id, workspace_path(self.project))
+        self.assertNotIn("--session-id", process.command)
+        self.assertIn("--session", process.command)
+        self.assertEqual(process.resumed_from, newer)
+        self.assertFalse(marker.exists())
+
+    async def test_broken_marker_session_falls_back_to_fresh(self) -> None:
+        """A marker whose session cannot be opened is cleared, not fatal."""
+        session_dir = self._session_dir()
+        session_dir.mkdir(parents=True, exist_ok=True)
+        old = session_dir / "2026-12-01T00-00-00-000Z_old.jsonl"
+        old.write_text('{"type": "session"}\n', encoding="utf-8")
+        self._write_marker({"sessionId": "broken-1",
+                            "sessionFile": str(session_dir / "broken-1.jsonl"),
+                            "saved_at": 1})
+
+        process = await self.runtime.acquire(
+            self.project.id, workspace_path(self.project))
+        self.assertTrue(process.alive)
+        self.assertIsNone(process.resumed_from)
+        # Fell back to a brand-new session, not to the old .jsonl nor the marker.
+        self.assertNotIn("--session-id", process.command)
+        self.assertNotIn("--session", process.command)
+        self.assertFalse(self._marker_path().exists())
+        self.assertTrue(old.is_file(), "old session files are never deleted")
+
+    async def test_active_markers_are_isolated_per_project(self) -> None:
+        other = self.app.projects.create("Other Pi Project", "second project")
+        self._write_marker({"sessionId": "s-a", "sessionFile": "", "saved_at": 1})
+        self._write_marker({"sessionId": "s-b", "sessionFile": "", "saved_at": 1},
+                           other.id)
+
+        first = await self.runtime.acquire(
+            self.project.id, workspace_path(self.project))
+        second = await self.runtime.acquire(other.id, workspace_path(other))
+        self.assertEqual(first.command[first.command.index("--session-id") + 1],
+                         "s-a")
+        self.assertEqual(second.command[second.command.index("--session-id") + 1],
+                         "s-b")
+        self.assertNotIn("--session", first.command)
+        self.assertNotIn("--session", second.command)
+
+        status, payload = await self._new_session()
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(self._read_marker()["sessionId"], "s-2")
+        self.assertEqual(self._read_marker(other.id)["sessionId"], "s-b")
+
+        status, payload = await self.api.handle(
+            "GET", "/api/pi/state", {"project_id": other.id}, b"")
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["data"]["data"]["sessionId"], "s-b")
+
+    async def test_marker_write_failure_does_not_fail_new_session(self) -> None:
+        session_dir = self._session_dir()
+        with mock.patch("stackflowos.pi_agent.runtime.os.replace",
+                        side_effect=OSError("disk full")):
+            status, payload = await self._new_session()
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["data"]["command"], "new_session")
+        self.assertFalse(self._marker_path().exists())
+        leftovers = list(session_dir.glob(f".{ACTIVE_SESSION_FILE}.*.tmp"))
+        self.assertEqual(leftovers, [], "a failed marker write must clean its tmp file")
 
     async def test_running_turn_is_not_reaped(self) -> None:
         process = await self.runtime.acquire(
