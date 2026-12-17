@@ -91,7 +91,7 @@ $ python3 -m pytest -q tests/test_agent_runner.py tests/test_agent_limits.py \
 
 1. **目标能力审批的重试链路未变**：`ToolExecutor._capability_call` 不向 hub 传 `approval_id`；hub 侧首次返回 `pending` 时 worker 映射为 `DENIED: capability ...`，人工批准后需模型再调用一次，由目标能力的 grant（一旦批准生成的 allow 规则）在同 scope 上自动匹配。若目标能力为 high/一次授权且 scope 变化，可能再次等待审批。本轮未扩大 schema 增加 `approval_id` 参数；如线上仍见反复 pending，建议另开任务给 `capability.call` 增加 `approval_id` 并透传。
 2. **外层元审批的自动放行**：默认 `security.auto_allow_low=true` 会自动放行 `capability.call` 外层请求；若操作员设 `auto_allow_low=false`，外层也会要求审批（双重提示），这是严格模式的可接受代价，目标审批始终保留。
-3. **内置工具不能经 `capability.call` 执行**：如 reviewer 试图用 `capability.call {name:"shell.exec"}` 取 shell，会被 hub 拒绝并映射为 `capability.call is unavailable ...`；这是有意的权限边界，不视为本次缺陷。
+3. **内置工具不能经 `capability.call` 执行**：如 reviewer 试图用 `capability.call {name:"shell.exec"}` 取 shell，会被 hub 拒绝；task-5 已把该错误映射为“内置工具请直接调用”提示（见 §6），这是有意的权限边界，不视为缺陷。
 4. **文本 JSON 未知名提示**：`LLMBrain`、`agent_chat` 已给点号提示；`session/chat.py` 的未知名仍由 `session/operator.py` 返回 `UNKNOWN_TOOL` + supported 列表（`operator.py` 不在写域，未改其文案）。
 5. **非标准别名**：只回译 `provider_tool_name` 的确定性下划线映射（`fs_read` 等）；模型自造别名（如 `read_file`）仍按未知工具拒绝。
 6. **既有文档小差异**：`docs/architecture.md` §6.1 的 `project.access` 行是 operator 工具别名（映射到 `project.attach`），本就不在 `CAPABILITIES`；本次仅新增 `capability.call` 行，未改该既有行。
@@ -101,3 +101,74 @@ $ python3 -m pytest -q tests/test_agent_runner.py tests/test_agent_limits.py \
 
 - 等待 Lead 全量回归与评审；本文档所列测试均已在当前工作树通过。
 - 若需回退：本次改动均为独立小改动，可按文件级回退；`docs/t-23-patch-ready.patch` 为删除操作。
+
+## 6. task-5 追补：原生工具调用参数包进 `{"args": ...}`（E2E 主因）
+
+### 6.1 根因
+
+- 原生 tool calling 的 `arguments` 应是工具 schema 的扁平字段，但 native 系统提示仍把 legacy `_ACTION_PROTOCOL`（`{"tool":...,"args":{...}}`）作为主协议，模型把 `{"args": {...}}` 又套进了 native 参数：
+  - lead 的 `task_update` arguments=`{"args":{"task_id":"t-4","patch":{...}}}` → `_task_id_arg` 取不到 `task_id`，连续 6 次 `argument 'task_id' is required (agent has no task)` 后 `TOOL_LOOP` 停止；
+  - `fs_list` arguments=`{"args":{"path":"artifacts"}}` → `path` 取不到，静默回退为 workspace 根；
+  - `wait` arguments=`{"args":{"seconds":60}}` → `_wait_seconds` 取不到，默认 5.0s。
+- 三个 native 调用点在执行前都没有解包逻辑：`LLMBrain._parse_tool_call`、`session/agent_chat.py` native 分支、`session/chat.py` native plan。
+
+### 6.2 修法
+
+- **纯函数** `stackflowos/ai/types.py::normalize_native_arguments(arguments, expected_names)`（并在 `ai/providers.py` 重导出）：
+  - 工具 schema 不声明 `args`/`arguments` 时，单独一层的 `{"args": {...}}` / `{"arguments": {...}}` 视为 legacy 包装并解包，支持多层嵌套（最多 4 层）；合法扁平参数原样返回（副本）。
+  - 工具自身声明了 `args`（当前仅 `capability.call` 的 `{name, args}`）时不盲目拆：`{"name":"x","args":{...}}` 保留；`{"args":{"name":"x","args":{...}}}`、`{"arguments":{"name":"x","args":{...}}}`、多包一层均解包为 `{"name":"x","args":{...}}`；`{"args":{"city":"HZ"}}` 这类明显是工具自有 `args` 对象的形态保留，缺 `name` 仍按必填报错。
+  - 空 `args`（无参数工具，如 `unit.list`）包装也解包为 `{}`。
+  - 非 dict 输入返回 `{}`；不修改入参。
+- **三个 native 调用点统一接入**：
+  - `ai/llm.py::LLMBrain._parse_tool_call`：按 `TOOLS[name].args` 归一化，保留未知工具与 `arguments 必须是对象` 原错误语义；真正缺必填参数仍由 `ToolExecutor` 报错。
+  - `session/agent_chat.py` native 分支：按该 role 的 `ToolSpec.args` 归一化。
+  - `session/chat.py` native plan：按 `OPERATOR_TOOLS[ALIASES.get(name, name)].args` 归一化；归一化后的扁平 args 同时写入 `tool_calls` 回显与执行调用；未知名仍交给 `OperatorTools` 返回 `UNKNOWN_TOOL`。
+- **提示词去混淆**：
+  - `ai/prompts.py` 新增 `_NATIVE_ACTION_PROTOCOL`；`tool_call_protocol(role, native=False)` 默认仍返回 legacy 协议（既有断言与 legacy provider 不变），`native=True` 时返回原生协议：明确 arguments 直接使用扁平字段、不要包在 `{"args": ...}`/`{"arguments": ...}`、不要再带 `tool` 字段；仅当无法使用原生调用时才退回 JSON 动作协议。
+  - `ai/llm.py::_system` 按 `supports_native_tools` 选用 native/legacy 文本，不再在 native 提示里整段附带 legacy `_ACTION_PROTOCOL`。
+  - `session/agent_chat.py::_system_prompt` 与 `session/chat.py::_llm_reply` 的 native 模式同样明确“扁平字段、不要包在 args 里”；legacy 模式保留 JSON 动作说明。顺带移除 `chat.py` 中原被立即覆盖的死 `system = (...)` 赋值，避免 legacy JSON 提示残留误导维护者。
+- **配套改进（`agents/tools.py`）**：
+  - `capability.call` 描述明确“只用于 MCP/插件/外部 provider 工具；不要用它调用内置工具（`fs.*` / `task.*` / `shell.exec` / `wait` 等），内置工具直接调用同名工具即可”；
+  - `_task_id_arg` 报错改为提示“没有自己任务的 Agent（如 lead）必须显式传 `task_id`（例如 `{"task_id": "t-4"}`）”；
+  - 当模型误用 `capability.call` 调内置工具、hub 返回 `... is a built-in tool` 时，worker 映射为“X 是内置工具，不能走 capability.call，请直接调用该内置工具”，而不是泛化的“桥不可用”。
+
+### 6.3 新增/更新测试与证据
+
+- `tests/test_native_arguments.py`（新）：
+  - 纯函数：`task.update` / `fs.list` / `wait` 的 `args`/`arguments`/多层包装解包；`capability.call` 的扁平保留、单/双层包装展开与自有 args 不误拆；遍历 `TOOLS` + `OPERATOR_TOOLS` 全部工具断言单层/双层 wrapper 解包（共 75 subtests）。
+  - LLMBrain native：`task_update`、`task_note`、`fs_list`、`wait`、`agent_spawn`、`capability.call`（3 种 wrapper 形态）解包并回写扁平历史；`wait` 归一化后 `_wait_seconds == 60.0`（不再回退 5.0）；缺 `task_id` 仍保留缺失状态；native/legacy 系统提示分别含原生扁平规则/legacy JSON 协议，legacy 不含原生提示、native 不含 legacy `{"tool": "fs.write"}` 示例。
+  - ToolExecutor：wrapped `fs.list` 实际列出 `artifacts`（`note.txt`）；wrapped `wait` 打桩 `asyncio.sleep` 后 `waited_s == 60.0` 且 `sleep` 收到 60.0；wrapped `task.update`/`task.note`/`agent.spawn` 到达 sys RPC；wrapped `capability.call` 未误拆；缺 `task_id` 报错含 `{"task_id": "t-4"}` 提示且无审批 RPC；缺 `shell.exec.command` 仍报错；`capability.call` 误调内置工具给出直接调用提示；`capability.call` 描述含禁止内置工具措辞。
+- `tests/test_agent_chat.py`：新增 native wrapped-args 回归（`fs_read` `{"args":{"path":"notes/a.txt"}}` 成功读文件、tool 结果含正文、回显扁平 args、native 系统提示含“扁平字段/不要包在”且无 legacy“系统只认 JSON 动作对象”）。
+- `tests/test_chat_agent_loop.py`：新增 operator native wrapped-args 回归（`unit_list` `{"args":{"kind":"service"}}` → `filters == {"tier":"service"}`、回显扁平 args、native 系统提示含扁平字段规则）。
+
+验证命令与结果：
+
+```text
+$ python3 -m py_compile stackflowos/ai/types.py stackflowos/ai/providers.py \
+    stackflowos/ai/prompts.py stackflowos/ai/llm.py \
+    stackflowos/session/agent_chat.py stackflowos/session/chat.py \
+    stackflowos/agents/tools.py tests/test_native_arguments.py \
+    tests/test_agent_chat.py tests/test_chat_agent_loop.py
+py_compile: OK
+
+$ python3 -m pytest -q tests/test_llm.py tests/test_provider_tool_names.py \
+    tests/test_llm_tool_name_fallback.py tests/test_t23_prompt_contract.py \
+    tests/test_agent_chat.py tests/test_chat_agent_loop.py \
+    tests/test_agent_tools.py tests/test_native_arguments.py
+134 passed, 161 subtests passed in 12.19s
+
+$ python3 -m pytest -q tests/test_llm.py tests/test_provider_tool_names.py \
+    tests/test_llm_tool_name_fallback.py tests/test_t23_prompt_contract.py \
+    tests/test_agent_chat.py tests/test_chat_agent_loop.py \
+    tests/test_agent_tools.py tests/test_native_arguments.py \
+    tests/test_agent_reviewer.py tests/test_security.py tests/test_operator.py \
+    tests/test_agent_runner.py tests/test_chat_context.py tests/test_chat_routing.py
+243 passed, 178 subtests passed in 16.60s
+```
+
+### 6.4 残余风险
+
+1. **包装形态边界**：只识别顶层为 `"args"`/`"arguments"` 的 dict 包装；若模型发出 `{"tool":"task_update","args":{...}}`（同时带 `tool` 字段）或 `{"args": ...}` 之外的自定义包装，则不会被解包，仍按普通参数处理并由工具校验报错/回退默认值。E2E 实证形态已覆盖。
+2. **`capability.call` 的 `args` 歧义**：`{"args":{"name":...}}` 会按需求展开为 `{"name":...}`；若模型本意是把 `{"name":...}` 当工具自有 `args` 而漏传顶层 `name`，会被当成缺失 `args` 的合法调用。两者都是缺参/边界情况，不影响正常扁平与标准包装形态。
+3. **原生工具名仍以 schema 为准**：native 提示中说明函数名如 `task_update`，而 legacy/执行入口使用点号内部名；两条路径的翻译与回译已在 task-1/task-5 覆盖，若模型在 native 调用中自造第三种名字仍会被判未知工具。
+4. **未做全量回归**：仍按任务约束只跑相关测试，全量 pytest、合并与 webassets 构建由 Lead 执行；本次未做 git 写操作，未改 `docs/architecture.md`。

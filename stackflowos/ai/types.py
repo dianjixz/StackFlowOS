@@ -193,6 +193,90 @@ def _normalise_arguments(value: Any) -> tuple[dict, str]:
     return {}, str(value)
 
 
+_NATIVE_WRAPPER_KEYS = ("args", "arguments")
+_MAX_NATIVE_UNWRAP = 4
+
+
+def _expected_field_names(expected_names: Any) -> set[str]:
+    """Normalise a ToolSpec args mapping / name iterable to a name set."""
+    if not expected_names:
+        return set()
+    if isinstance(expected_names, str):
+        return {expected_names}
+    if isinstance(expected_names, dict):
+        return {str(key) for key in expected_names}
+    try:
+        return {str(name) for name in expected_names}
+    except TypeError:
+        return set()
+
+
+def _payload_serviceable_as_arguments(payload: Any,
+                                      expected: set[str]) -> bool:
+    """Whether ``payload`` plausibly holds the tool's real flat arguments.
+
+    Used only for a tool whose schema itself declares an ``args`` field
+    (``capability.call``): a bare ``{"args": X}`` there is ambiguous, so it is
+    unwrapped only when ``X`` looks like the actual ``{name, args}`` payload
+    (or another wrapper around it).  For schemas without an ``args`` field the
+    wrapper key is never legitimate, so the caller unwraps unconditionally.
+    """
+    if not isinstance(payload, dict) or not payload:
+        return False
+    if not expected:
+        return True
+    wrapper_keys = set(_NATIVE_WRAPPER_KEYS)
+    # A non-wrapper field the tool declares (capability.call's ``name``) is
+    # strong evidence that this really is the flat payload.
+    if set(payload) & (expected - wrapper_keys):
+        return True
+    # Otherwise it can still be one more wrapper layer, e.g.
+    # {"args": {"arguments": {"name": "x", "args": {...}}}}.  Unknown extra
+    # keys mean it is more likely the tool's own args object: keep it intact.
+    if set(payload) <= wrapper_keys:
+        return any(
+            _payload_serviceable_as_arguments(payload.get(key), expected)
+            for key in payload
+        )
+    return False
+
+
+def normalize_native_arguments(arguments: Any,
+                               expected_names: Any = ()) -> dict:
+    """Unwrap legacy JSON-action envelopes from native tool-call arguments.
+
+    Native function calling expects ``arguments`` to be the tool's own flat
+    parameter object.  Models that also see the JSON action protocol sometimes
+    send ``{"args": {...}}`` (or ``{"arguments": {...}}``) instead, which is
+    silently ignored for optional fields (``fs.list`` lists the workspace root
+    instead of ``artifacts``) or fails required-argument validation
+    (``task.update`` loses ``task_id``).  This pure helper strips such
+    envelopes, repeatedly for nested wrappers, while keeping a tool's own
+    ``args`` parameter intact (``capability.call`` expects ``{name, args}``).
+
+    ``expected_names`` is the tool's schema (*args mapping*, iterable of names,
+    or empty).  A flat argument dict is returned unchanged (as a copy).
+    """
+    if not isinstance(arguments, dict):
+        return {}
+    expected = _expected_field_names(expected_names)
+    current = dict(arguments)
+    for _ in range(_MAX_NATIVE_UNWRAP):
+        if len(current) != 1:
+            break
+        key, value = next(iter(current.items()))
+        if key not in _NATIVE_WRAPPER_KEYS or not isinstance(value, dict):
+            break
+        if key in expected and not _payload_serviceable_as_arguments(
+                value, expected):
+            # The schema declares this field and the inner dict does not look
+            # like the tool's real payload: keep it (e.g. capability.call's
+            # own ``args`` parameter).
+            break
+        current = dict(value)
+    return current
+
+
 @dataclass
 class LLMResult:
     """Normalised provider response used by brains and chat services."""
@@ -280,4 +364,5 @@ def coerce_tool_calls(values: Any) -> list[ToolCall]:
 
 
 __all__ = ["LLMResult", "ToolCall", "Usage", "coerce_tool_call",
-           "coerce_tool_calls", "parse_tool_arguments"]
+           "coerce_tool_calls", "normalize_native_arguments",
+           "parse_tool_arguments"]

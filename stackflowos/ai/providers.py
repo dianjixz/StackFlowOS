@@ -49,7 +49,8 @@ from .telemetry import (
     estimate_tokens,
     get_runtime,
 )
-from .types import LLMResult, ToolCall, Usage, parse_tool_arguments
+from .types import (LLMResult, ToolCall, Usage, normalize_native_arguments,
+                    parse_tool_arguments)
 
 _log = get_logger("ai.llm")
 
@@ -1545,6 +1546,7 @@ __all__ = [
     "gemini_tools",
     "internal_tool_name",
     "normalise_finish_reason",
+    "normalize_native_arguments",
     "openai_tool_schemas",
     "provider_tool_name",
 ]

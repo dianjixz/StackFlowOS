@@ -32,10 +32,12 @@ from ..util.jsonio import read_json, write_json
 from ..util.logging import get_logger
 from ..ai.llm import attach_runtime, complete, supports_native_tools
 from ..ai.providers import internal_tool_name, provider_tool_name
-from ..ai.types import ToolCall, Usage, coerce_tool_calls
+from ..ai.types import (ToolCall, Usage, coerce_tool_calls,
+                        normalize_native_arguments)
 from . import chat_context
 from .chat_context import ChatSummary
-from .operator import catalog_text, native_tool_schemas, tool_names
+from .operator import (ALIASES, OPERATOR_TOOLS, catalog_text,
+                       native_tool_schemas, tool_names)
 
 MAX_HISTORY = 200
 
@@ -1085,37 +1087,11 @@ class ChatService:
             snap = self.app.snapshot()
         except Exception:
             snap = {}
-        system = (
-            "你是 StackFlowOS 的系统助手，也是操作员的代理，拥有系统管理权限。"
-            "你可以看到最近对话历史和实时系统状态；回答要延续上下文，"
-            "引用之前说过的项目/任务时先核对实时状态。"
-            "用户通过对话下达指令；需要操作时只输出一个 JSON 对象："
-            '{"tool":"工具名","args":{...}}。不要请求审批、不要输出多个 JSON、'
-            "不要编造工具名。不需要操作时直接用中文回答，简洁、具体，"
-            "不要编造状态里没有的事实。若用户要求做某件事而你没有对应工具，"
-            "直接说明做不到，并给出最接近的可执行选项。工具参数类型必须符合"
-            "目录标注（例如 priority 是整数 0..3）；参数错误会被拒绝，"
-            "如实转述错误，不要用“操作完成”掩盖。\n"
-            "关于你自己过去做过什么：历史里以「操作失败：」「处理失败：」"
-            "「这个操作没做成：」「我这边出了点问题：」开头的内容是系统回显，"
-            "按真实结果对待，不要否认、也不要改口说成「我自己编的」；除此之外的"
-            "历史叙述都不能当证据，拿不准就说「我记不清」，不要补写自白。"
-            "系统状态数字只能来自本轮注入的实时状态或本轮工具返回，"
-            "不要复述历史消息里的旧数字。\n"
-            "项目 agents 与系统 units 是两套名册：`agents` 只有在项目里干活的工人；"
-            "系统级服务（sys.0、llm.0、mcp.0、pi.0 等）只出现在 `units.list` 里，"
-            "其 `project_id` 为 null。worker 层为 0 只表示没有项目工人在跑，"
-            "不等于系统里没有进程。问某个服务/进程（例如 pi agent）在不在时，"
-            "先看本轮注入的 `units.list` 或实调 unit.list，用 unit_id 回答，"
-            "不要拿项目 agents 名册当答案。\n\n"
-            + catalog_text()
-            + "\n\n实时状态（JSON，只包含聊天需要的摘要）："
-            + json.dumps(self._chat_context(snap), ensure_ascii=False)
-        )
         native = supports_native_tools(self.provider)
         if native:
             tool_rule = (
-                "需要操作时直接调用工具；可以连续调用多个，每一步都能看到工具返回。"
+                "需要操作时直接调用工具；arguments 直接使用工具参数（扁平字段），"
+                "不要包在 {\"args\": ...} 里。可以连续调用多个，每一步都能看到工具返回。"
                 "拿到结果后自己判断下一步，直到能给操作员一个结论。"
                 "不要编造工具名，也不要用“操作完成”掩盖失败。")
         else:
@@ -1251,7 +1227,13 @@ class ChatService:
                 plan = []
                 for index, call in enumerate(calls):
                     name = internal_tool_name(call.name, known)
-                    args = call.arguments if isinstance(call.arguments, dict) else {}
+                    # Operator arguments come from the native schema (flat
+                    # fields); unwrap a legacy {"args": {...}} envelope if the
+                    # model mixed the two protocols.
+                    spec = OPERATOR_TOOLS.get(ALIASES.get(name, name))
+                    args = normalize_native_arguments(
+                        call.arguments,
+                        spec.args if spec is not None else ())
                     plan.append((call, call.id or f"call-{step}-{index}", name, args))
                 signature = tuple((name, json.dumps(args, sort_keys=True,
                                                     ensure_ascii=False, default=str))

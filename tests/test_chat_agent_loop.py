@@ -10,6 +10,7 @@ model stopped, and an honest message when the step budget runs out.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import tempfile
 import time
@@ -330,6 +331,32 @@ class ChatAgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(steps[0]["data"]["ok"])
         payload = provider.calls[1][-1]["content"]
         self.assertIn("UNKNOWN_TOOL", payload)
+
+    async def test_native_wrapped_arguments_are_unwrapped_for_operator_tools(self):
+        # E2E: lead/chat models wrapped native arguments in {"args": {...}}.
+        self.app.config.pi.enabled = True
+        provider = NativeProvider([
+            call("c1", "unit_list", args={"kind": "service"}),
+            "查完了。",
+        ])
+        self.app.chat.provider = provider
+        answer = await self.app.chat._llm_reply("看看服务单元")
+
+        self.assertIn("查完了", answer)
+        steps = self.events("chat.step")
+        self.assertEqual([row["data"]["tool"] for row in steps], ["unit.list"])
+        self.assertTrue(steps[0]["data"]["ok"])
+        tool_messages = self.tool_messages(provider.calls[1]["messages"])
+        payload = json.loads(tool_messages[-1]["content"])
+        self.assertEqual(payload["data"]["filters"], {"tier": "service"})
+        echoed = [item for item in provider.calls[1]["messages"]
+                  if item.get("role") == "assistant" and item.get("tool_calls")]
+        self.assertEqual(
+            json.loads(echoed[0]["tool_calls"][0]["function"]["arguments"]),
+            {"kind": "service"})
+        system = provider.calls[0]["messages"][0]["content"]
+        self.assertIn("扁平字段", system)
+        self.assertIn("不要包在", system)
 
     async def test_no_operator_tools_still_answers(self):
         provider = NativeProvider(["我在，但这次没有可用的操作工具。"])

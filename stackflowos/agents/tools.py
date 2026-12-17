@@ -218,7 +218,9 @@ TOOLS: dict[str, ToolSpec] = {spec.name: spec for spec in (
     _spec("net.fetch", "net.fetch", "抓取 http/https 网页",
           {"url": "string", "max_bytes": "integer"}, "medium"),
     _spec("capability.call", "capability.call",
-          "调用 hub 上注册的能力工具（MCP/插件/外部 provider）。这是低风险元能力，"
+          "调用 hub 上注册的 MCP/插件/外部 provider 能力工具。只用于这些外部能力；"
+          "不要用它调用内置工具（fs.* / task.* / shell.exec / wait 等），"
+          "内置工具直接调用同名工具即可。这是低风险元能力，"
           "最终审批仍由 hub 侧按目标能力强制执行",
           {"name": "string", "args": "object"}, "low"),
     _spec("task.update", "task.manage",
@@ -865,7 +867,10 @@ class ToolExecutor:
         """``task_id`` argument, defaulting to the agent's own task."""
         task_id = _arg_optional_str(args, "task_id") or self.task_id
         if not task_id:
-            raise ToolError("argument 'task_id' is required (agent has no task)")
+            raise ToolError(
+                "argument 'task_id' is required (agent has no task); "
+                "agents without their own task (e.g. lead) must pass task_id "
+                'explicitly, such as {"task_id": "t-4"}')
         return task_id
 
     # -- path confinement -------------------------------------------------
@@ -1775,6 +1780,14 @@ class ToolExecutor:
             if code in ("DENIED", "UNAUTHORIZED", "FORBIDDEN",
                         "PERMISSION_DENIED"):
                 raise ToolError(f"DENIED: {code}: {message}") from exc
+            if code == "BAD_REQUEST" and "built-in tool" in message:
+                # Common model mistake: routing a built-in tool through the
+                # external-capability bridge.  Name the right action instead of
+                # reporting the bridge as unavailable.
+                raise ToolError(
+                    f"{name!r} 是内置工具，不能用 capability.call 调用；"
+                    "请直接调用该内置工具本身（如 task.update / fs.read / "
+                    "shell.exec / wait）。") from exc
             if code in ("NOT_FOUND", "NOT_IMPLEMENTED", "BAD_REQUEST",
                         "UNAVAILABLE"):
                 raise ToolError(

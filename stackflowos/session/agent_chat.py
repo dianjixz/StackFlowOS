@@ -51,7 +51,7 @@ from ..agents.tools import TOOLS, ToolExecutor, ToolResult, tools_for
 from ..ai.llm import (attach_runtime, complete, openai_tool_schemas,
                       supports_native_tools)
 from ..ai.providers import internal_tool_name, provider_tool_name
-from ..ai.types import coerce_tool_calls
+from ..ai.types import coerce_tool_calls, normalize_native_arguments
 from ..ai.prompts import SYSTEM_PROMPT_OS, role_prompt
 from ..errors import BadRequest, Conflict, SfoError
 from ..security import Principal
@@ -650,6 +650,7 @@ class AgentChatService:
                  for spec in tools]
         native_specs = openai_tool_schemas(specs)
         native = supports_native_tools(self.provider)
+        specs_by_name = {spec.name: spec for spec in tools}
         records: list[dict] = []
         bad_format = 0
         if executor is None:
@@ -681,8 +682,14 @@ class AgentChatService:
             action: dict | None
             if native_calls:
                 call = native_calls[0]
-                action = {"tool": internal_tool_name(call.name, allowed),
-                          "args": dict(call.arguments or {}),
+                resolved = internal_tool_name(call.name, allowed)
+                spec = specs_by_name.get(resolved)
+                action = {"tool": resolved,
+                          # Native arguments are flat schema fields; models
+                          # sometimes echo the legacy {"args": {...}} envelope.
+                          "args": normalize_native_arguments(
+                              call.arguments,
+                              spec.args if spec is not None else ()),
                           "_native": True,
                           "_call_id": call.id or f"call-{step}",
                           # Keep the provider spelling for the assistant
@@ -945,6 +952,23 @@ class AgentChatService:
                 or getattr(project, "workspace_mode", "") == "attached-ro"):
             read_only_note = ("项目当前是只读/已归档：可以读取文件，但不能写文件、"
                               "删除文件或执行命令。\n")
+        native = supports_native_tools(self.provider)
+        if native:
+            protocol_rules = (
+                "- 需要动手时直接调用提供的工具（function calling）：arguments "
+                "直接使用工具参数（扁平字段），不要包在 {\"args\": ...} 或 "
+                "{\"arguments\": ...} 里；不需要动手时直接用自然语言回答。\n"
+                "- 仅当无法使用原生工具调用时，才退回 JSON 动作协议："
+                '{"tool": "工具名", "args": {...}}；不要加 Markdown 代码块，'
+                "不要一次输出多个 JSON。\n"
+                "- 不要使用 DSML、XML、<tool>、<invoke> 等标签伪造调用。\n")
+        else:
+            protocol_rules = (
+                "- 需要动手时输出一个 JSON 对象："
+                '{"tool": "工具名", "args": {...}}；不要加 Markdown 代码块，'
+                "不要一次输出多个 JSON；工具结果会作为下一条消息回给你。\n"
+                "- 不要使用 DSML、XML、<tool>、<invoke> 或函数调用标签；"
+                "系统只认 JSON 动作对象。\n")
         return "\n\n".join((
             SYSTEM_PROMPT_OS,
             role_prompt(agent.role),
@@ -956,13 +980,8 @@ class AgentChatService:
             "- 当操作员要求检查、修改、运行、创建内容时，先调用工具，"
             "不要只描述步骤；工具结果会作为下一条消息发给你，你可以继续调用，"
             "最后用自然语言总结（引用真实路径与结果）。\n"
-            "- 需要动手时，优先直接调用提供的工具（function calling）；"
-            "如果模型无法使用原生调用，才输出一个 JSON 对象："
-            '{"tool": "工具名", "args": {...}}；不要加 Markdown 代码块，'
-            "不要一次输出多个 JSON。\n"
-            "- 不要使用 DSML、XML、<tool>、<invoke> 或函数调用标签；"
-            "系统只认 JSON 动作对象。\n"
-            "- 每次只调用一个工具；文件路径只能位于项目 workspace 内。\n"
+            + protocol_rules
+            + "- 每次只调用一个工具；文件路径只能位于项目 workspace 内。\n"
             "- 中高风险动作会进入审批，等待操作员放行；被拒绝时如实说明，"
             "不要换路径或命令绕过。\n"
             "- 不要使用 finish 协议；不需要动手时直接用自然语言回答。\n"

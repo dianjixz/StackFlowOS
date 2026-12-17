@@ -44,7 +44,7 @@ from .telemetry import (CHARS_PER_TOKEN, attach_provider_runtime,
                         clip_text_to_tokens, estimate_messages_tokens,
                         estimate_tokens)
 from .types import (LLMResult, ToolCall, Usage, coerce_tool_calls,
-                    parse_tool_arguments)
+                    normalize_native_arguments, parse_tool_arguments)
 
 _log = get_logger("ai.llm")
 
@@ -364,11 +364,9 @@ class LLMBrain:
         return text
 
     def _system(self, view: Any = None) -> str:
+        native = supports_native_tools(self.provider)
         text = "\n\n".join((SYSTEM_PROMPT_OS, role_prompt(self.role),
-                             tool_call_protocol(self.role)))
-        if supports_native_tools(self.provider):
-            text += ("\n\n本模型支持原生工具调用：优先直接调用提供的工具；"
-                     "如果无法使用原生调用，再按上面的 JSON 协议输出。")
+                             tool_call_protocol(self.role, native=native)))
         skills = self._skills(view) if view is not None else ""
         if skills:
             text += "\n\n" + skills
@@ -663,13 +661,16 @@ class LLMBrain:
     @staticmethod
     def _parse_tool_call(call: ToolCall, tools: Any) -> tuple[Any, str]:
         from ..agents.brain import Action
+        from ..agents.tools import TOOLS
 
         name, error = LLMBrain._resolve_tool_name(call.name, tools)
         if name is None:
             return None, error
         if not isinstance(call.arguments, dict):
             return None, "arguments 必须是对象"
-        return Action(tool=name, args=dict(call.arguments)), ""
+        expected = TOOLS[name].args if name in TOOLS else ()
+        args = normalize_native_arguments(call.arguments, expected)
+        return Action(tool=name, args=args), ""
 
     @staticmethod
     def _parse(payload: dict | None, tools: Any) -> tuple[Any, str]:

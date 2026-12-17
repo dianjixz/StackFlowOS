@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 from stackflowos.app import App
+from stackflowos.ai.types import LLMResult, ToolCall
 from stackflowos.config import Config, default_root
 from stackflowos.errors import Conflict, NotFound
 from stackflowos.session.agent_chat import AgentChatService, _parse_action
@@ -60,6 +61,25 @@ class ScriptedProvider:
         if self.replies:
             return self.replies.pop(0)
         return "收到。"
+
+    async def ping(self):
+        return {"ok": True}
+
+
+class NativeScriptedProvider:
+    """Provider double that returns native tool calls."""
+
+    name = "scripted-native"
+    model = "scripted-native"
+
+    def __init__(self, responses: list) -> None:
+        self.responses = list(responses)
+        self.calls: list[tuple[list[dict], object]] = []
+
+    async def chat_with_tools(self, messages, tools=None, **kwargs):
+        self.calls.append(([dict(item) for item in messages], tools))
+        item = self.responses.pop(0)
+        return LLMResult(text=item) if isinstance(item, str) else item
 
     async def ping(self):
         return {"ok": True}
@@ -199,6 +219,40 @@ class AgentChatTests(unittest.IsolatedAsyncioTestCase):
         second = provider.calls[1][0]
         self.assertIn("工具结果（fs.read）", second[-1]["content"])
         self.assertIn("alpha-only-marker", second[-1]["content"])
+
+    async def test_native_wrapped_arguments_are_unwrapped_for_role_tools(self) -> None:
+        # E2E: native call arguments were wrapped as {"args": {"path": ...}}.
+        provider = NativeScriptedProvider([
+            LLMResult(text="", tool_calls=[ToolCall(
+                "c1", "fs_read", {"args": {"path": "notes/a.txt"}})]),
+            "我读到了 notes/a.txt，内容是 alpha-only-marker。",
+        ])
+        self.use(provider)
+        await self.app.agent_chat.send_user(self.agent.id, "读一下 notes/a.txt")
+        history = await self.wait_messages(2)
+
+        tools = history[1]["meta"]["tools"]
+        self.assertEqual(len(tools), 1)
+        self.assertEqual(tools[0]["tool"], "fs.read")
+        self.assertEqual(tools[0]["state"], "ok")
+        second = provider.calls[1][0]
+        tool_messages = [item for item in second
+                         if item.get("role") == "tool"]
+        self.assertTrue(tool_messages)
+        self.assertIn("alpha-only-marker", tool_messages[-1]["content"])
+        echoed = [item for item in second
+                  if item.get("role") == "assistant" and item.get("tool_calls")]
+        self.assertEqual(echoed[0]["tool_calls"][0]["function"]["name"],
+                         "fs_read")
+        self.assertEqual(
+            json.loads(echoed[0]["tool_calls"][0]["function"]["arguments"]),
+            {"path": "notes/a.txt"})
+        # Native prompt teaches flat arguments and does not present the legacy
+        # {"tool", "args"} envelope as the primary protocol.
+        system = provider.calls[0][0][0]["content"]
+        self.assertIn("扁平字段", system)
+        self.assertIn("不要包在", system)
+        self.assertNotIn("系统只认 JSON 动作对象", system)
 
     async def test_text_json_unknown_tool_is_rejected_with_dotted_hint(self) -> None:
         provider = ScriptedProvider([
