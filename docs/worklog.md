@@ -665,3 +665,36 @@
 - **live 状态清理（p-3）**：重启 hub 加载新代码；aggregator-106 自动运行并更新 brief；按证据复核
   关闭 t-16/t-18/t-19/t-21/t-22/t-23（done，附操作员备注），t-13/t-17/t-20 保留 blocked 并备注
   （可 task.update status=todo 重派 / 可由操作员决定关闭）；p-3 现为 done 8 / blocked 3 / 进度 73%。
+
+### 11:30–13:50 线上真实验证：新会话跨重启持久 + 主/功能 Agent 自主闭环 13/13
+
+- **部署**：`systemctl --user restart stackflowos-hub.service` 加载全部修复（HEAD 00ab433/13a22a1 等）；
+  `/healthz` 200，状态无损；重启时 `reconcile_stale_agents` 无遗留非终态行（历史终态保留）。
+- **pi 新会话跨重启（task-7）实测**：打开 `#/pi/p-3` 首屏即显示真实 PID（不再"尚未启动"）；
+  点击「新会话」→ marker 写入新 sessionId `01a2820e-...`、消息数 0；重启 hub 后再打开，
+  仍为该空会话（journal: `resumed_from=...01a2820e....jsonl`），旧 872 条会话完好保留在磁盘，
+  不再被错误续回。
+- **权限可见性实测**：项目详情「Agent 权限」显示 13 条生效规则与「能力默认结果与规则覆盖」
+  （shell.exec 6 条放行规则、fs.write/agent.spawn/data.write/project.update 各 1 条；net.fetch/
+  project.archive/fs.delete/agent.kill/project.delete 仍默认需审批）；Agent 对话侧栏规则说明、
+  派工弹窗角色摘要与项目规则数均正常渲染。
+- **线上主/功能 Agent 真实闭环**（操作员重置 t-13 → `POST /api/agents {role:lead, project_id:p-3, task_id:t-13}`）：
+  - 新 lead `agent-lead-3` 拿到新 unit `lead.2`（未复用历史 lead.1/lead.3），claim t-13；
+  - lead 自主重置/重派 t-17→reviewer-8/9、创建 t-24（coder-16 跑 pytest 落盘证据）、
+    t-20 改口径给 coder-17+reviewer-10、创建 t-25 全量回归给 tester-6；
+  - tester-6 独立运行 `python3 -m pytest -q tests`（HEAD 00ab433）→ **1661 passed, 3 skipped,
+    830 subtests, exit 0**，落盘 `review/t-25-full-regression.md`；
+  - reviewer 多轮复核后 t-13 于第五轮由 reviewer-13 放行，lead-4 收尾；p-3 最终
+    **13/13 done、进度 100%、0 blocked**（45 个 Agent 历史记录，活跃 0）。
+  - 过程中 lead 曾创建 t-24 让 coder 跑 `tests/test_ai_tool_sequence.py`（10 passed）补运行证据，
+    reviewer 因无 shell 不能自己跑 pytest 而打回/放行，属角色权限边界（已如实写入 review 产物）。
+- **线上 agent 自发现的新 bug（已修，未及在本次重启前生效）**：`event.query` 的
+  `since_ts/until_ts` 被模型填 0 时，工具把 `until_ts=0` 透传给 `EventLog.query`（语义为
+  ts<=0），导致历史查询恒空，reviewer/lead 的 brief 连续记录"event.query 无法回查本项目历史事件"。
+  已修：`agents/tools.py::_event_query` 把非正时间戳视为未设置；`tests/test_agent_tools.py`
+  新增 `test_event_query_ignores_zero_timestamp_filters`（正数边界仍透传）。
+- **提交**：agent 产物（review/t-13…t-25 等）与本轮修复一并提交；`logs/codex/*` 属 .gitignore 运行日志。
+- **残余**：① reviewer 无 `shell.exec`，需要运行证据的任务仍依赖 tester/human（t-17/t-13 最终以
+  单测+全量回归+静态核对为口径，真实带 tool 的 LLM chat 请求未在线上发起）；② t-20 的 codex
+  本机不可用，lead 已改验收为 E1–E5 覆盖核对；③ autonomy 对 t-23 的 retry budget 已耗尽（5 次），
+  由人工/lead 重置后才会再派；④ 旧 agent 历史记录（blocked/dead）保留，不占活跃槽位。
