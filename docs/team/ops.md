@@ -62,7 +62,8 @@ WebReply(text, content_type="text/plain; version=0.0.4; charset=utf-8")
 | `sfo_units` | gauge | `state,tier` | `app.unit_cards()` 按状态/层级计数（含 sys.0） |
 | `sfo_unit_restarts_total` | counter | – | 所有单元 `restart_count` 之和 |
 | `sfo_agents` | gauge | `status,role` | `app.supervisor.list()`；不可用时退回 `stats()["by_status"]` + `role="unknown"` |
-| `sfo_agent_queue_depth` | gauge | – | 依次探测 `queue_depth/queue_size/pending_dispatches/pending_count/queued`（可调用或属性/字典）；没有则为 0 |
+| `sfo_agent_queue_depth` | gauge | – | 依次探测 `queue_depth/queue_size/pending_dispatches/pending_count/queued`（可调用或属性/字典）；没有来源时输出 `-1`，同时 `sfo_agent_queue_known` 为 0 |
+| `sfo_agent_queue_known` | gauge | – | 0/1，表示 `sfo_agent_queue_depth` 是否有真实来源 |
 | `sfo_projects` | gauge | `status` | `app.projects.list()` |
 | `sfo_tasks` | gauge | `status` | `app.projects.task_list()`（全部项目） |
 | `sfo_approvals_pending` | gauge | – | `app.approvals.pending_count()` |
@@ -106,14 +107,16 @@ app.llm_usage() -> {"tokens": [{"provider":"openai","model":"gpt","kind":"prompt
 ```json
 {
   "observability": {
-    "notify_events": ["approval.created", "approval.expired", "unit.failed"],
+    "notify_events": ["approval.requested", "approval.expired",
+                      "approval.timeout", "failure.detected",
+                      "agent.failed", "sys.booted", "sys.shutdown"],
     "notify_timeout_s": 5.0,
     "webhooks": [
       {
         "type": "webhook",
         "name": "ops-hook",
         "url": "https://hooks.example/sfo",
-        "events": ["approval", "unit.failed"],
+        "events": ["approval", "agent.failed"],
         "headers": {"Authorization": "Bearer <secret>"},
         "timeout_s": 3,
         "retries": 1,
@@ -128,8 +131,14 @@ app.llm_usage() -> {"tokens": [{"provider":"openai","model":"gpt","kind":"prompt
 ```
 
 * 每个 sink 的 `events` 缺省时用 `notify_events`；显式 `[]` 表示不接收任何事件；
-  事件类型支持点号前缀匹配（`"approval"` 匹配 `approval.created` 但不匹配
+  事件类型支持点号前缀匹配（`"approval"` 匹配 `approval.requested` 但不匹配
   `approvalbook`）。
+* `approval.created` 从未被发射；真实的新请求事件是 `approval.requested`
+  （旧配置里的 `approval.created` 不会报错，只是匹配不到）。`approval.timeout`
+  默认已进入 `notify_events`，用于把"审批静默过期"推到值守渠道。
+* 失败事件以 `failure.detected` / `failure.action` / `agent.failed` 为主；
+  默认订阅 `failure.detected` 与 `agent.failed`。`unit.failed` 仍被自治失败集合
+  接受，但当前核心代码没有发射点，因此不在默认订阅里。
 * 只允许 `http://` / `https://`；其它 scheme / 缺 url 的 sink 会跳过并在 health
   `last_error` 中记录（不记录 URL/headers 原文）。
 * 同名 sink 自动加 `-2` 后缀；`enabled=false` 跳过。
@@ -144,7 +153,7 @@ POST `Content-Type: application/json`（`Authorization` 等配置的 header 原�
 
 ```json
 {
-  "type": "approval.created",
+  "type": "approval.requested",
   "seq": 42,
   "ts": 1730000000000,
   "project_id": "p-1",
@@ -172,7 +181,7 @@ POST `Content-Type: application/json`（`Authorization` 等配置的 header 原�
 * 每个 sink 的**最终结果**写一条 `approval.notified` 事件：
 
 ```json
-{"sink":"ops-hook","event_type":"approval.created","event_seq":42,
+{"sink":"ops-hook","event_type":"approval.requested","event_seq":42,
  "ok":true,"status":200,"attempts":1,"error":null}
 ```
 
@@ -263,11 +272,24 @@ config.json                    # 存在才打包（默认脱敏 secret 字段；
 state/...                      # projects/counters/rules/approvals/agents/chat/memory...
 projects/<id>/workspace/...    # Agent 产物
 events/...                     # events.jsonl + 轮转文件
+agent-context.db(-wal|-shm)    # 存在才打包：每个 Agent 的对话上下文库（按文件拷贝）
+pi/...                         # 存在才打包：pi 会话 .jsonl + active-session.json
 ```
 
 **明确排除**：`run/`（socket/lock 是进程身份）、`tmp/`、`logs/`（体积大且事件日志才是
-权威审计）、`backups/`（否则备份套备份）。符号链接/设备/FIFO **不跟随、不打包**，
-跳过项写入 manifest `skipped`（最多 200 条）。
+权威审计）、`backups/`（否则备份套备份）。仓库根 `logs/operator/`（系统助手
+`shell.exec` 日志）与仓库根遗留的 `.artifacts/` 也不在 `<state>/` 归档内（托管项目
+工作区内的 `.artifacts/` 随 `projects/` 打包）。符号链接/设备/FIFO
+**不跟随、不打包**，跳过项写入 manifest `skipped`（最多 200 条）。
+`tmp/` 由 `cleanup_scratch(tmp_dir, keep_days)` 在 hub 启动时按
+`storage.tmp_keep_days`（默认 7 天，0 禁用）清理（顶层条目、跳过 symlink、
+best-effort）；`agents.roster_retention_days`（默认 7 天）控制终态 roster 清理。
+
+**定时备份**：`deploy/stackflowos-backup.service`（oneshot，调
+`/usr/bin/python3 -m stackflowos backup`，加载 `web.env`）+
+`deploy/stackflowos-backup.timer`（每日 03:30、`Persistent=true`、
+RandomizedDelaySec=10min）已加入 `deploy/`；安装与验证见
+[deploy/README.md](../../deploy/README.md)。定时器不保证停写一致性。
 
 `create_backup` 在写 tar 的同时对实际写入的字节计算 sha256/size，manifest 与归档
 内容天然一致；写临时文件（0600，mkstemp）后 `os.replace` 原子发布；`keep` 保留最新
@@ -279,8 +301,8 @@ manifest 一致，但不同文件可能来自不同瞬间；需要严格一致�
 
 **config.json 脱敏**：`create_backup(..., include_secrets=False)` 是默认值，
 `api_key`/`token`/`secret`/`password` 等命中的字段整体写成 `***`；显式
-`create_backup(..., include_secrets=True)` 才原样打包（`sfo backup` 是否暴露该开关
-以 CLI 当前实现为准）。restore 通过 `_restore_masked_secrets` 把 `***` 与目标机器
+`create_backup(..., include_secrets=True)` 或 `sfo backup --include-secrets` 才原样
+打包。restore 通过 `_restore_masked_secrets` 把 `***` 与目标机器
 现有配置合并：目标已有真实值的回填，没有的保持 `***`（需人工补齐），并在结果里
 统计 restored/missing。
 
@@ -299,8 +321,10 @@ manifest 一致，但不同文件可能来自不同瞬间；需要严格一致�
    换入后移到新 state 的 `backups/`，返回路径在 `result["backup"]`。
 7. 通过 `os.replace` 原子换入；旧树先改名 `.pre-restore-<ts>-<pid>`，失败回滚，
    成功才删除。
-8. 若被恢复的归档本身位于 state 目录下（默认 `state/backups`），通过 hardlink（失败
+8. 若被恢复的归档本身位于 state 目录下（默认 `<state>/backups`），通过 hardlink（失败
    则 copy）保留到新 state 的 `backups/`，不会“恢复完把唯一备份删了”。
+9. `restore` 会替换整个 state 目录：被排除的 `run/tmp/logs/backups` 不会从旧 state
+   带入；`agent-context.db`/`pi/` 随新树恢复。
 
 ### export
 
@@ -314,7 +338,7 @@ JSONL 每行一条原始 event 字典；CSV 表头 `seq,ts,type,source,project_i
 `app.health()["extensions"]["backup"]`：
 
 ```json
-{"ok": true, "dir": ".../state/backups", "backups": 3, "bytes": 12345,
+{"ok": true, "dir": "<state>/backups", "backups": 3, "bytes": 12345,
  "last_backup": ".../sfo-backup-....tar.gz", "keep": 7}
 ```
 
@@ -435,8 +459,8 @@ log handlers [('StreamHandler', None), ('RotatingFileHandler', 33554432)]
    扫全部历史）。
 3. `sfo_llm_tokens_total`/`cost` 仅在 LLM 子系统提供 usage 时出现样本；形状是
    getattr 兼容层，不保证覆盖未来所有实现。
-4. `sfo_agent_queue_depth` 依赖 agent 子系统暴露队列；当前没有来源时为 0，不能
-   据此判断“没有排队”。
+4. `sfo_agent_queue_depth` 依赖 agent 子系统暴露队列；当前没有来源时输出 `-1` 且
+   `sfo_agent_queue_known=0`，不能据此判断“没有排队”。
 5. `sfo_http_requests_total` 只统计 `/api/*`，且第一次 scrape 时可能尚无样本
    （HELP/TYPE 已输出）；静态资源、`/healthz`、SSE 建连不计。
 6. 通知可靠性为**尽力而为**：队列上限 2000（eventlog 侧满队列丢最旧）、待发送
@@ -445,10 +469,19 @@ log handlers [('StreamHandler', None), ('RotatingFileHandler', 33554432)]
 7. 通知 payload **发送前就脱敏**（不只是日志/事件）：webhook 收不到 secret 字段；
    如果某个接收方确实需要原始值，应改为显式配置白名单（当前不支持，安全默认）。
 8. 备份包含 `config.json`（默认把 secret 字段脱敏为 `***`；`include_secrets=True`
-   才含明文）与 `state`（规则/审批/记忆），因此归档 0600；请不要把 `backups/` 放到
-   共享目录或提交到 git。备份不是一致性快照（hub 运行中可能跨瞬间），严格场景
-   先停 hub。
+   才含明文）、`state`（规则/审批/记忆/chat/agent-chat/autonomy 等）、`projects`、
+   `events`、`agent-context.db`（含 `-wal`/`-shm`）与 `pi/`；排除
+   `run/tmp/logs/backups` 与仓库根 `logs/operator/`。因此归档 0600；请不要把
+   `backups/` 放到共享目录或提交到 git。备份不是一致性快照（hub 运行中可能跨瞬间，
+   `agent-context.db` 也是文件拷贝而非 SQLite 在线备份），严格场景先停 hub。
 9. 恢复的 manifest 校验保证归档自洽，但不等于“可信来源”：恶意但自洽的归档仍会
    被恢复；只从自己产生的备份恢复。
 10. `restore` 会替换整个 state 目录（包括项目工作区）；`force=True` 时已自动备份
     当前 state，但如果磁盘空间不足，备份会先失败并放弃恢复（安全侧）。
+11. `tmp/` 清理（`cleanup_scratch`，`storage.tmp_keep_days`）与终态 roster 清理
+    （`Supervisor.prune_finished(keep_days=...)`，`agents.roster_retention_days`）
+    都是 best-effort、默认 7 天；0 表示禁用。事件流仍保留完整历史，roster 里被清掉的
+    终态行不会影响审计。
+12. 定时备份由 `deploy/stackflowos-backup.service/.timer` 提供（每日 03:30，
+    `Persistent=true`）；它和手动 `sfo backup` 一样是运行中逐文件打包，不提供快照
+    一致性，也不自动验证恢复可用性。

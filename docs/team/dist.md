@@ -14,7 +14,7 @@
 | ProjectStore counters 可注入后端（项目数据仍是 JSON） | `stackflowos/projects/store.py` |
 | mDNS 发现扩展（编解码/广播/浏览/路由/discover_hubs） | `stackflowos/transport/discovery.py` |
 | 可选 pyzmq 的 ZMQ 桥 + CLI | `stackflowos/transport/zmq_bridge.py` |
-| 部署 | `deploy/Dockerfile`、`deploy/stackflowos.service`、`deploy/README.md` |
+| 部署 | `deploy/Dockerfile`、`deploy/stackflowos.service`、`deploy/stackflowos-backup.service`、`deploy/stackflowos-backup.timer`、`deploy/README.md` |
 | 测试 | `tests/test_dist_*.py`（6 个文件） |
 | 本文件 | `docs/team/dist.md` |
 
@@ -268,9 +268,10 @@ python -m stackflowos.transport.zmq_bridge \
 ## 7. 部署
 
 - `deploy/Dockerfile`：`python:3.12-slim` 两阶段；builder 装 `build-essential/cmake` 编译 pynng，runtime 只拷 venv；UID/GID 10001；`/data` volume；`SFO_STATE_DIR=/data`；`EXPOSE 17800 tcp` + transport pool；healthcheck 打匿名 `/healthz`；entrypoint `stackflowos hub --host 0.0.0.0 --allow-remote`。**不装 pyzmq**（可选依赖）。
-- `deploy/stackflowos.service`：systemd **user** unit；`StateDirectory=stackflowos` + `SFO_STATE_DIR=%S/stackflowos`；`EnvironmentFile=-%h/.config/stackflowos/hub.env` 放 `SFO_WEB_TOKEN`；`Restart=on-failure`；加固项（`NoNewPrivileges`、`PrivateTmp`、`ProtectSystem=strict`）；ExecStart 假设 `~/.local/bin/stackflowos`，venv 需改。
-- `deploy/README.md`：容器/systemd 安装、TLS/远程绑定/Host 白名单、备份恢复（SQLite `.backup` / 停机 tar）、升级步骤、故障排查。
-- **冷备语义（文档已写清）**：`cluster.standby` 是**同状态目录第二进程轮询 `run/hub.lock` 接管**；不是 Raft/选主，无日志复制；共享状态目录是硬要求；active 只是挂起（SIGSTOP/VM freeze/网络分区）时无法判定死亡；切换期间数秒不可用；lease fencing 只能防止旧 worker 用过期 token 动作，不提供多写一致性。具体接管实现由 Lead/cluster.standby 扩展接线。
+- `deploy/stackflowos.service`：同步自参考主机、安装为 `~/.config/systemd/user/stackflowos-hub.service` 的 systemd **user** unit；`WorkingDirectory` 指向仓库、`ExecStart=/usr/bin/python3 -m stackflowos hub --port 17800`、`EnvironmentFile=-.../.config/stackflowos/web.env`、`ExecStartPost` 用匿名 `/healthz` 探活、`Restart=always`、`KillMode=control-group`；含参考主机专用的 `ExecStartPre=~/.local/bin/stackflowos-prestart.sh 17800` 与绝对路径，换机器需按 `deploy/README.md` 调整。
+- `deploy/stackflowos-backup.service` + `.timer`：每日 03:30（`Persistent=true`、随机延迟 10min）执行 `/usr/bin/python3 -m stackflowos backup`，写入 `<state>/backups/`。
+- `deploy/README.md`：容器/systemd 安装、TLS/远程绑定/Host 白名单、备份恢复与覆盖范围（`agent-context.db`、`pi/`；排除 `run/tmp/logs/backups`）、升级步骤、故障排查。
+- **冷备语义（文档已写清）**：`cluster.standby` 是**同状态目录第二进程轮询 `run/hub.lock` 接管**；不是 Raft/选主，无日志复制；共享状态目录是硬要求；active 只是挂起（SIGSTOP/VM freeze/网络分区）时无法判定死亡；切换期间数秒不可用；lease fencing 只能防止旧 worker 用过期 token 动作，不提供多写一致性。锁与等待逻辑实际在 `stackflowos/app.py::App._acquire_hub_lock` 内实现；`extensions.py` 里仍列有 `stackflowos.cluster.standby`，但该模块当前不存在，会静默跳过（不影响 `--standby`）。
 
 ## 8. 测试
 

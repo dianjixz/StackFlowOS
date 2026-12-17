@@ -62,6 +62,11 @@ L0 的契约窄到只有三样东西：`work_id + action + object/data`。
 * **worker 进程**承载一个 Agent，自己执行本地工具（读写文件、跑命令），
   动作前通过 RPC 向 sys 申请能力。这对应真实 OS 的"进程本地执行 + 内核授权"。
 * worker 由 hub 的 `AgentSupervisor` 用 `subprocess` 拉起；进程退出 = Agent 死亡。
+  正常退出的 worker 由 supervisor 的 watchdog 周期回收（`reap_exited`），
+  释放进程对象与日志 fd，不留下 zombie。
+* **pi 子进程（可选，Posture A）**：`pi.enabled=true` 时 hub 按项目惰性拉起
+  `pi --mode rpc`（cwd = 项目 workspace，会话文件在 `<state>/pi/<project_id>/`），
+  工具执行只写 `pi.*` 审计事件，不经过 `approval.0`；见 §8.6。
 * IPC 与 TCP 走同一条 `Envelope`，只是 URL 不同；一把开关切换：
   `transport.mode = ipc | tcp`。
 
@@ -73,12 +78,16 @@ L0 的契约窄到只有三样东西：`work_id + action + object/data`。
 | 项目 | `p-<n>` | `p-1` |
 | 任务 | `t-<n>` | `t-7` |
 | 里程碑 | `m-<n>` | `m-1` |
-| Agent | `agent.<role>.<n>` | `agent.coder.4` |
+| Agent | `agent-<role>-<n>` | `agent-coder-4` |
+| 对话话题 | `th-<10 位 hex>` | `th-3f1a9c2e77` |
 | 审批请求 | `apr-<random>` | `apr-3f1a` |
 | 租约 | `lease-<random>` | `lease-9c2e` |
+| 事件 source（pi） | `pi.<project_id>` | `pi.p-3` |
 | 事件 | 全局 `seq` + `id` | `seq=42` |
 
 work_id 里带 `kind`，是为了让"这是什么进程"从地址上就能读出来（`ps` 的直觉）。
+`unit.allocate` 与 supervisor 共用 `AgentSupervisor.fresh_work_id()`，会跳过历史
+roster/counter 已占用的 id，避免 hub 重启后把新 Agent 注册到旧记录上。
 
 ### 2.2 地址
 
@@ -142,6 +151,8 @@ work_id 里带 `kind`，是为了让"这是什么进程"从地址上就能读出
 | `sys.info` | `{}` | 版本、uptime、transport、seq |
 | `sys.hwinfo` | `{}` | `{cpu, mem, load, disk}` |
 | `sys.stats` | `{}` | 单元/Agent/项目/租约/事件计数 |
+| `sys.config.get` | `{}` | 当前公开配置（secret 脱敏） |
+| `sys.config.set` | `{patch}` 或 section patch | 校验 + 持久化 + 热更新；仅 operator/进程内 |
 | `unit.allocate` | `{kind, label?, project_id?}` | `{work_id, rpc_address, events_address, sys_events_address, transport}` |
 | `unit.addresses` | `{work_id}` | 同上（worker 启动时获取 supervisor 预先分配的地址） |
 | `unit.register` | 单元完整信息（见 5.1） | `{work_id, registered_at}` |
@@ -156,12 +167,16 @@ work_id 里带 `kind`，是为了让"这是什么进程"从地址上就能读出
 | `approval.request` | `{principal, capability, scope, reason, preview, project_id?, task_id?, ttl_s?}` | `ApprovalRequest` |
 | `approval.status` | `{request_id}` | `ApprovalRequest` |
 | `approval.use` | `{grant_id}` | `{ok}` |
+| `approval.claim` | `{request_id, principal?}` | `ApprovalRequest`（按 principal 认领/校验） |
+| `approval.decide` | `{request_id, decision, mode?, note?}` | `ApprovalRequest`；仅 operator |
 | `approval.list` | `{status?, project_id?}` | `[ApprovalRequest]` |
 | `rule.list` | `{active_only?}` | `[Rule]` |
+| `rule.create` / `rule.update` / `rule.delete` | 规则字段 / `{rule_id, patch}` / `{rule_id}` | `Rule` / `{deleted}`；仅 operator |
 | `project.create` | `{name, goal, created_by, auto_lead?}` | `Project` |
 | `project.list` | `{status?}` | `[Project]` |
 | `project.get` | `{project_id}` | `Project` |
-| `project.update` | `{project_id, patch}` | `Project` |
+| `project.health` | `{project_id}`（缺省取 principal 的 project） | 入住自检报告（同 `GET /api/projects/{id}/healthcheck`） |
+| `project.update` | `{project_id, patch}` | `Project`（worker 只能改 `brief`） |
 | `project.archive` | `{project_id}` | `{project, agents_stopped, approvals_canceled, leases_released}` |
 | `project.delete` | `{project_id, confirm, purge_workspace?}` | `{deleted, name, tasks_removed, agents_stopped, workspace_purged, external_workspace_preserved}` |
 | `project.attach` | `{name?, path, goal?, allow_writes?}` (HTTP/operator) | `CARD`（含 `external/workspace_mode/attached_now`） |
@@ -181,11 +196,23 @@ work_id 里带 `kind`，是为了让"这是什么进程"从地址上就能读出
 | `agent.kill` | `{agent_id, reason?}` | `{ok}` |
 | `agent.list` | `{project_id?, status?}` | `[Agent]` |
 | `event.append` | 事件 `{type, data, project_id?, source?}` | `{seq}` |
-| `event.since` | `{seq, limit?, project_id?}` | `[EventRecord]` |
-| `memory.get` / `memory.set` | `{project_id, key, value?}` | `{value}` |
+| `event.since` | `{seq, limit?, project_id?, latest?, types?, source?, agent_id?, since_ts?, until_ts?}` | `[EventRecord]`（见下方说明） |
+| `memory.get` / `memory.list` / `memory.set` | `{project_id, key}` / `{project_id}` / `{project_id, key, value}` | `{value}` / `{memory}` / `{ok}` |
+| `capability.call` | `{name, args?, project_id?, task_id?}` | 能力目录工具结果（目标能力仍由 hub 审批） |
 | `chat.send` | `{text}` | `{message_id}`（仅本地；worker 不需要） |
 
 未知 action → `BAD_REQUEST`；handler 抛 `SfoError` → 对应 code。
+`PRIVILEGED_ACTIONS`（`sys.config.set`、`rule.*`、`approval.decide/list`、
+`project.create/list/delete`、`unit.kill/allocate`、`chat.send`）拒绝 worker 单元；
+`unit.register/heartbeat/release`、`lease.*`、`approval.status/use/claim` 等由连接
+principal 绑定身份，不接受调用方伪造。
+
+`event.since` 的语义：带过滤参数（`types/source/agent_id/since_ts/until_ts`）时走
+`EventLog.query`；否则 `seq>0` 走增量 `since`；当 `latest=true` 且 `seq<=0` 且无过滤
+时返回**最近** N 条（`EventLog.query(project_id=..., limit=...)`，仍按旧→新排序）。
+`event.query`（Agent 工具与系统助手工具）在没有有效 `since` 与正时间边界时会设置
+`latest=true`；`since_ts=0`/`until_ts=0` 视为"未设置"（否则会被当成 1970 年上界导致
+空结果）。两者都支持 `types`/`source`/`agent_id`/`since_ts`/`until_ts` 过滤，语义一致。
 
 ### 3.2 单元侧 RPC（hub → worker）
 
@@ -232,7 +259,7 @@ worker 必须实现这四个动作。
 ```python
 @dataclass
 class UnitInfo:
-    work_id: str; kind: str            # sys|lead|coder|reviewer|tester|researcher|reviewer|agg
+    work_id: str; kind: str            # sys|lead|architect|coder|tester|reviewer|researcher|aggregator|pi|...
     label: str; project_id: str | None
     pid: int | None; host: str; transport: str
     rpc_address: str; events_address: str
@@ -306,7 +333,10 @@ active/review/degraded 项目，只有**任务签名变化**（任务 id/status/
 状态）且当前没有在跑的 aggregator 时才拉起一个（受 max_workers 约束），避免空闲项目
 每 4 分钟无限生成汇总 Agent。aggregator 只通过 `project.update` 写项目 brief，不再往
 workspace 写 `brief.md`；每个项目保留最近 5 条已结束 aggregator 记录，完整历史仍在
-事件流里。demo 在项目进入 review 后也会立刻跑一次，确保 brief 不为空。
+事件流里。该循环同时按 `agents.roster_retention_days`（默认 7 天，`0` 禁用）清理
+早于阈值的终态 Agent 行；`App` 启动时还会按 `storage.tmp_keep_days`（默认 7 天）
+清理 `<state>/tmp` 顶层陈旧条目（跳过 symlink，best-effort）。demo 在项目进入
+review 后也会立刻跑一次，确保 brief 不为空。
 
 ### 5.5 调度（Scheduler）
 
@@ -316,53 +346,78 @@ workspace 写 `brief.md`；每个项目保留最近 5 条已结束 aggregator �
 
 ### 5.6 事件日志（EventLog）
 
-* append-only JSONL：`<state>/events/events.jsonl`，超过 8MB 轮转。
+* append-only JSONL：`<state>/events/events.jsonl`；按
+  `storage.eventlog_rotate_bytes`（默认 64MB）gzip 轮转、保留
+  `eventlog_rotate_keep`（默认 5）份。
 * 全局单调 `seq`；`since(seq)` 支持重放（UI 刷新/断线重连）。
-* 内存保留最近 5000 条；更早从文件回读。
+* 内存保留最近 5000 条（`memory_limit`）；更早从文件/归档回读；`query()` 从新旧
+  两端倒序扫描，受 `query_max_scan_records`/`query_max_scan_bytes` 预算约束。
 * `subscribe()` 返回 `asyncio.Queue`；慢消费者丢弃最旧记录，不阻塞写。
 * hub 每秒跑一次维护循环：`approvals.sweep()` 把过期 pending 置 `expired`（fail
   closed），`leases.sweep()` 回收过期租约。Agent 死亡/被杀/项目归档时，其名下
   pending 审批会被系统以 `deny` 关闭，避免“人走单还挂着”。
-* `EPHEMERAL_TYPES = ("chat.delta", "agent.chat.delta", "agent.chat.tool",
-  "agent.chat.state", "stream.chunk")` 不落盘、不占 seq 持久位置
-  （仍递增 seq，只是不写文件；重启后 seq 从文件最大值继续）。
+* `EventLog.EPHEMERAL_TYPES = {"chat.delta", "agent.chat.delta", "stream.chunk"}`，
+  `is_transient()` 还会把所有 `*.delta`（含 `pi.delta`、`pi.thinking.delta`、
+  `pi.tool.delta`）判为 transient：它们分配 `seq` 并实时广播、留在内存尾窗口，
+  但不写盘、持久化回放时跳过；重启后 `seq` 从持久化最大值继续。
+* `event.since`/`event.query`：过滤参数走 `EventLog.query`；`since(seq)` 保持增量
+  语义；无有效游标和正时间边界时，`event.query`（Agent 工具与操作员工具同口径）以
+  `latest=true` 取最近 N 条（旧→新排序）。
+* `EventLog` 可被可选 SQLite backend 接管（`storage.backend=sqlite`），JSONL 与
+  SQLite 不双写；`storage.consistency` 提供只读分叉检查。
 
 ### 5.7 事件目录（稳定契约）
 
 ```
-sys.booted / sys.ready / sys.shutdown / sys.config.updated
-unit.allocated / unit.registered / unit.online / unit.suspect / unit.offline
-unit.released / unit.quarantined / unit.restarted / unit.paused / unit.resumed
-unit.state_changed / unit.action / unit.probe / sys.standby.promoted
-autonomy.patrol.started / autonomy.patrol.completed / autonomy.finding
-autonomy.dispatched / autonomy.approval / autonomy.policy.changed / autonomy.error
+sys.booted / sys.ready / sys.shutdown / sys.standby.promoted
+sys.config.updated / sys.llm.updated
+unit.registered / unit.online / unit.suspect / unit.offline / unit.released
+unit.restarted / unit.quarantined / unit.paused / unit.state_changed
 lease.acquired / lease.renewed / lease.released / lease.expired / lease.preempted
-project.created / project.updated / project.archived / project.progress / project.degraded / project.completed
-project.deleted / project.delete.completed / project.archive.completed / project.purge.failed
-project.onboarded / project.onboard.requested
-task.created / task.updated / task.claimed / task.started / task.review
-task.completed / task.blocked / task.artifact / task.note
-agent.spawned / agent.registered / agent.working / agent.waiting / agent.finished
-agent.blocked / agent.failed / agent.terminated / agent.heartbeat / agent.step
-approval.requested / approval.decided / approval.auto / approval.expired / approval.used / approval.ui_decided
-operator.action
+approval.requested / approval.auto / approval.decided / approval.expired
+approval.timeout / approval.used / approval.claimed / approval.ui_decided / approval.notified
 rule.created / rule.updated / rule.deleted
+project.created / project.updated / project.progress / project.archived
+project.degraded / project.completed / project.deleted / project.archive.completed
+project.delete.completed / project.purge.failed / project.onboarded / project.onboard.requested
+project.attach.completed / project.attached / project.access.changed / project.access.updated
+project.git_rollback
+task.created / task.updated / task.claimed / task.started / task.review / task.completed
+task.blocked / task.artifact / task.note
+agent.spawned / agent.registered / agent.queued / agent.dequeued / agent.queue_restored
+agent.configured / agent.working / agent.waiting / agent.step / agent.finished
+agent.blocked / agent.failed / agent.terminated / agent.timeout
+operator.action
 tool.invoked / tool.result / tool.denied / tool.failed
 capability.called / capability.failed / capability.pending
 skill.scanned / skill.enabled / skill.disabled / skill.invalid
-plugin.loaded / plugin.unloaded / plugin.invalid
-mcp.connected / mcp.disconnected / mcp.tool.called
-llm.usage / llm.context.trimmed / approval.notified
+plugin.loaded / plugin.unloaded / plugin.invalid / plugin.failed
+mcp.starting / mcp.connected / mcp.disconnected / mcp.connect_failed
+mcp.call_pending / mcp.tool.called / mcp.tool.failed
+llm.usage / llm.context.trimmed
 failure.detected / failure.action
-chat.message / chat.delta / chat.typing / chat.step / chat.threads
+autonomy.patrol.started / autonomy.patrol.completed / autonomy.finding
+autonomy.dispatched / autonomy.approval / autonomy.policy.changed / autonomy.error
+chat.message / chat.delta（typing 帧带 typing=true）/ chat.step / chat.compacted / chat.threads
 agent.chat.message / agent.chat.delta / agent.chat.tool / agent.chat.state / agent.chat.thread
-memory.updated / demo.seeded
+pi.run.start / pi.run.end / pi.settled / pi.delta / pi.thinking.delta
+pi.toolcall.start / pi.toolcall.end / pi.tool.start / pi.tool.delta / pi.tool.end
+pi.ui.request / pi.compaction.start / pi.compaction.end / pi.event
+sandbox.capabilities / sandbox.unsandboxed / security.plugin_permissions
+memory.updated / memory.corrupt / demo.seeded
 ```
 
 事件 `data` 必须自包含：UI 不查库也能渲染一张卡片。
 主对话的 `chat.message` / `chat.delta` / `chat.step` / `chat.compacted` 均带 `thread_id`；
 `chat.threads` 携带 `{threads, active_thread_id}`，用于多标签页同步话题列表。
 金额/路径/命令等敏感预览放在 `preview` 字段，UI 原样展示。
+`approval.timeout` 的 `data` 含 `request_id`/`principal`/`capability`/`risk`/
+`project_id`/`expired_at`/`source` 等升级线索；`pi.*` 都带 `project_id`。
+以上为稳定事件的主要集合；新增/内部事件的完整清单以各模块 `eventlog.append`/
+`_emit` 调用点为准（例如 `tests/test_event_trust.py` 维护远程可追加事件的 allowlist）。
+失败主要通过 `failure.detected` / `failure.action` / `agent.failed` 表达；
+`observability.notify_events` 默认订阅这几类中的 `failure.detected` 与 `agent.failed`
+（见 §10），`unit.failed` 当前无核心发射点（历史/自治失败集合里仍可能出现该名字）。
 
 ---
 
@@ -490,9 +545,15 @@ class ApprovalRequest:
 * `decide(id, decision, mode)`：`mode` ∈ `once`（一次）、`session`（1h）、
   `always`（转成永久规则）。批准即生成/复用 grant，写 `approval.decided`。
 * `poll()`：过期 pending → `expired`，发事件；Agent 看到 expired 必须放弃动作。
+  每次超时同时写 `approval.timeout` 事件并进入有界操作员队列
+  `ApprovalBroker.timeout_queue()`（记录 `request_id`/`principal`/`capability`/
+  `risk`/`project_id`/`expired_at`/`source`）；`GET /api/approvals` 返回最近 20 条
+  `timeouts`，前端据此显示超时横幅并在 SSE 收到事件时弹 toast。
 * `use(grant_id)`：`once` 用一次即失效；记录 `approval.used`。
 * 没有人在线时，pending 到期自动拒绝（**fail closed**）。
 * 所有 `request/decide/use` 都进事件日志，审计页只读事件流。
+* `approval.timeout` 默认列入 `observability.notify_events`；当前没有自动改派/
+  升级审批人的机制（见 `docs/known-limitations.md` 第 3 条）。
 
 ### 6.4 系统助手 = 操作员代理（特权但全审计）
 
@@ -505,10 +566,14 @@ class ApprovalRequest:
 
 **它是 agent loop，不是一次性问答**（`session/chat.py::_agent_loop`）：
 决定 → 调一个/一批 operator 工具 → 把结果回灌 → 再决定，直到给出结论。
+上限全部来自 `config.operator`（设置 → 助手可热改），代码里只有兜底常量：
 
-* 回灌内容 = 渲染后的中文摘要 + 结构化 `data`，单条上限 6000 字符（超出标注截断）；
-* 上限 `MAX_CHAT_STEPS=6` 步、单轮 `CHAT_LOOP_BUDGET_S=240s`；模型连续两次发出
-  同一个调用（同工具同参数）就停，而不是把 6 步烧完；
+* 步数：`operator.max_tool_steps`（默认 12，范围 0–64；`0` = 不限制步数，此时墙钟
+  预算从 240s 放宽到 1h，且仍受重复调用检测约束）；`operator.repeat_call_limit`
+  （默认 1，0–10；连续发出同一工具同参数的调用达到该次数就停）；
+* 回灌内容 = 渲染后的中文摘要 + 结构化 `data`，单条按
+  `operator.max_tool_result_chars`（默认 65536，范围 1024–1MB；配置缺失时兜底
+  `TOOL_RESULT_CHARS=6000`）截断并标注；过长会提示模型缩小范围再查；
 * 每步写一条 `chat.step` 事件（工具名/参数摘要/ok），工具本身仍写
   `operator.action`——所以「助手做过什么」可以从事件流重放；
 * provider 支持原生 tool_calls 时用 `operator.native_tool_schemas()`（OpenAI 风格，
@@ -518,8 +583,9 @@ class ApprovalRequest:
 
 **多话题（`ChatThread`）**：`ChatService` 维护 `_threads`（id → 话题）和持久化的
 `_active_thread_id`。每个话题有独立 `messages`（≤200）、`ChatSummary`（滚动摘要）、
-`usage`、标题/归档标记；`chat.json` 升级为 v2（`threads` + `active_thread_id`），
-顶层仍镜像当前话题的 `messages`/`summary`。旧单线程文件自动迁移成「历史对话」。
+`usage`、标题/归档标记；`chat.json` 升级为 v2，只写 `threads` + `active_thread_id`
+（**不再写顶层 `messages`/`summary` 镜像**），并用紧凑 JSON（`write_json(..., compact=True)`）。
+旧单线程 v1 文件、以及带旧顶层镜像的 v2 文件都能读取并迁移成「历史对话」话题。
 
 * 每话题同时只跑一轮回复（`_tasks: thread_id → Task`），不同话题可并行；当前回合的
   工具步骤放在 `ContextVar`（`TurnState`）里，避免并发话题串步骤/串用量；
@@ -528,18 +594,32 @@ class ApprovalRequest:
   `thread_id`；前端只把匹配当前话题的流折进可见气泡；
 * 话题 CRUD：`create_thread` / `activate_thread` / `rename_thread` /
   `set_thread_archived` / `delete_thread`；归档话题只读；删除正在回复的话题返回 409；
-  删除/归档当前话题自动切到最近的非归档话题，若没有则新建空话题；
-* 新话题首条用户消息自动生成标题（≤28 字），重命名后不再自动覆盖；新建时可指定标题；
+  删除/归档当前话题自动切到最近的非归档话题，若没有（或所有话题都已归档）则新建
+  一个空话题；`create_thread` 受 `MAX_THREADS=100` 硬上限约束（归档话题也计入）；
+  自动兜底话题不受硬上限约束，反复归档兜底话题可使总数超过 100，需删除归档话题回落；
+* 新话题首条用户消息自动生成标题（`AUTO_TITLE_CHARS=28`，含末尾省略号），重命名后
+  `title_auto=false` 不再自动覆盖；新建时可指定标题；
+* 历史与容错：每话题保留最近 `MAX_HISTORY=200` 条；`send_user` 把超过 8000 字的
+  输入截到 8000；prompt 侧 `PER_MESSAGE_CHARS=4000` 只截历史窗口，当前用户消息以
+  完整原文占据唯一槽位（>4000 字不再重复注入）；截断/坏 JSON 的 `chat.json` 会被
+  隔离为 `chat.json.corrupt-<ts>` 并以新默认话题启动，坏 thread 行/重复 id 跳过；
+* 前端启动先拉 `/api/state` 快照再连 SSE，快照到位前丢弃 `chat.*` 事件；刷新/切换
+  话题时用 `GET /api/chat?limit=200&thread_id=...` 合并历史并保留期间 SSE 新消息；
 * 停止按钮按话题取消（`POST /api/chat/cancel {thread_id}`）；取消时把部分正文 +
-  「（已停止本轮回复）」写入该话题并保留工具/思考 meta；应用关停不写。
+  「（已停止本轮回复）」写入该话题并保留工具/思考 meta；正在运行的 operator shell
+  会连同进程组一起被终止；应用关停不写。
 
 边界：
 * 工人 Agent 仍然走 `approval.request`，助手身份不能替它们自动放行工作动作；
-* 助手**有** `shell.exec`（`session/shell.py`）：操作员本人的权限，但不进审批队列、
-  也不是无护栏的管道——默认 60s/最长 600s 超时并杀整个进程组、stdout/stderr 各
-  200KB 封顶（超出计数后丢弃）、子进程环境剔除密钥类变量（`*_TOKEN`/`*_KEY`/
-  `PASSWORD`…）、`security.allow_shell=false` 时整体关闭、`security.sandbox` 非 off 时
-  走 worker 同一套 landlock/bwrap 包装；每次调用写 `operator.action`；
+* 助手**有** `shell.exec`（`session/shell.py` + `operator.py::_shell_exec`）：
+  操作员本人的权限，但不进审批队列。护栏是：`operator.shell_commands` 白名单
+  单条命令（拒绝 shell 控制符与危险模式；`rm` 目标须在仓库/状态目录内）、`cwd`
+  必须落在仓库根内、默认 120s / 最长 600s 超时（超时或取消杀整个进程组）、
+  stdout/stderr 各按 `operator.shell_max_output_bytes`（默认 64KB）封顶、
+  子进程环境剔除密钥类变量、`security.allow_shell=false` 时整体关闭、
+  `security.sandbox` 非 off 时走与 worker 相同的 landlock/bwrap 包装；每次调用写
+  `operator.action` 并在 `<repo>/logs/operator/<date>.log` 留尾部日志。模型能看到
+  命令输出、且同 uid 可读文件不受 cwd 限制——见 `docs/known-limitations.md` 第 6 条；
 * 文件读取（`project.read`/`project.files`）仍限制在项目 workspace 内；
 * 删除项目在人工 UI 仍要求输入项目名；助手路径由对话指令触发，但保留完整审计；
 * 这是有意的信任选择：把"人机交互入口"等同于"操作员"。若未来接不可信输入，
@@ -605,20 +685,36 @@ class Project:
   清空，除非同一 patch 显式给出 `assignee`/`error`。`blocked` 保留失败者记录供审计；
   重派时由 lead 先置回 `todo`（或 runner 对 `blocked` 任务先回退再认领）。
 * 系统工作区：`<state>/projects/<p-id>/workspace`，由系统创建。
-* 项目入住（onboarding）：创建项目时写入固定骨架 `brief.md`、`tasks/`、`artifacts/`、
-  `logs/`、`tmp/`，并写入种子任务“入职自检”、记忆初值（goal/workspace/layout/
-  conventions/glossary）；`sfo project health <id>` / `project.health` 逐项检查
-  scope/workspace/骨架/看板/记忆/读预授权/审计并给出修复建议。
+* 项目入住（onboarding）：**新建托管项目**时写入固定骨架 `brief.md`、`tasks/`、
+  `artifacts/`、`logs/`、`tmp/`，并写入种子任务“入职自检”、记忆初值
+  （goal/workspace/layout/conventions/glossary）；`sfo project health <id>` /
+  `project.health` 逐项检查 `project.scope`/`agent.binding`/`workspace.*`/
+  `project.goal`/`project.brief`/`board.*`/`memory.seed`/`policy.*`/`eventlog.audit`/
+  `agents.active`/`agent.state` 并给出修复建议。`agents.active` 只把仍在阻塞开放任务
+  的历史 `blocked` Agent 当作告警。
 * 接入已有目录：`project.attach`/`POST /api/projects/attach`，目录不由系统创建；
   默认 `attached-ro`（Agent 只能读/列，`fs.write/fs.delete/shell.exec` 在 worker
   侧直接拒绝），显式 `allow_writes=true` 才是 `attached-rw`。同一路径重复接入会
-  返回已有项目。归档/删除只删项目记录，**绝不删除外部目录**。
-* 归档：先停止该项目全部 Agent、取消其 pending 审批、释放项目租约，
-  再把状态置 `archived`；工作区保留。
-* 删除：`project.delete` 需要 `confirm` 等于项目名（或 id）；先停 Agent、取消审批、
-  释放租约，再从 store 删除项目及其任务；仅对系统工作区执行
+  返回已有项目。**接入时不会隐式写骨架**（即使 attached-rw 也以
+  `write_files=False` 走 onboard）；缺骨架在健康检查里标 `warn`，提示"接入已有目录
+  不强制骨架，勿污染仓库"，不再建议对已有目录运行 `sfo project scaffold`；只有
+  操作员显式执行 `sfo project scaffold` / `POST .../onboard` 才写（attached-ro 拒绝）。
+  归档/删除只删项目记录，**绝不删除外部目录**。
+* workspace git（可选）：`security.workspace_git=true` 时，仅对带 `task_id` 的
+  attached-rw 任务启用每任务分支 `task/<project>-<task>` 并在任务结束尝试提交
+  （`workspace_git_commit`）；工作区必须是 git 仓库根，或由 `ensure_repo()` 初始化
+  （嵌套在更大仓库里的子目录会被拒绝）。`GET /api/projects/{id}/git` 只读查看，
+  `POST /api/projects/{id}/git/rollback` 仅 operator 且只允许 attached-rw；脏工作区
+  默认 409，`force=true` 先存 `refs/sfo-rollback-stash/*`。不 push、不配 remote、
+  禁用 git hooks。
+* 归档：先停止该项目全部 Agent 与 pi 进程（`notify_project_closed`）、取消其 pending
+  审批、释放项目租约，再把状态置 `archived`；工作区保留。
+* 删除：`project.delete` 需要 `confirm` 等于项目名（或 id）；先停 Agent 与 pi 进程、
+  取消审批、释放租约，再从 store 删除项目及其任务；仅对系统工作区执行
   `rmtree(<projects_dir>/<id>)`（路径校验）。外部目录永远保留，结果里
   `external_workspace_preserved=true`。事件流保留 `project.deleted` 记录。
+* 完成：`complete_project` 把 review 任务置 done、项目置 done，并停止该项目 Agent 与
+  pi 进程、写 `project.completed`。
 * 持久化：`<state>/state/projects.json`（全量、原子替换）；
   ID 计数器在 `<state>/state/counters.json`。
 * 每次变更发事件；卡片投影 `project.card()` 由 app 拼上 agents 统计后返回。
@@ -640,7 +736,7 @@ class Project:
 | `tester` | 随任务生灭 | shell.exec, fs.read | 跑测试，写测试报告 |
 | `reviewer` | 随任务生灭 | fs.read, data.read | 审产物，通过/打回 |
 | `aggregator` | 周期性，项目内 | data.read, project.update | 数据汇总，更新 brief |
-| `assistant` | hub 内常驻 | 低风险 + 派工 | 对话框里的系统助手 |
+| `assistant` | hub 内常驻 | operator 工具目录 + 受限 `shell.exec` | 对话框里的系统助手（不在 worker 进程内） |
 
 * "随项目生灭"由 `AgentSupervisor.archive(project)` 保证：归档即杀光 subprocess。
 * lead 随项目创建自动拉起（`agents.auto_spawn_project_lead`）。
@@ -654,12 +750,15 @@ class Project:
 ### 8.2 Agent 运行循环（worker 进程）
 
 ```
-connect(sys.rpc) → unit.allocate → bind own rpc/events → unit.register
+connect(sys.rpc) → unit.addresses → bind own rpc/events → unit.register
 → agent.register → 领取任务（lead/worker 不同）
 → loop: brain.step() → tools.run()（带审批） → task.update → agent.update
 → agent.finish → unit.release → dispose → exit
 ```
 
+`unit.allocate` 由 supervisor（或 `attach`/手动接入）在拉起进程前调用；worker 启动后
+用 `unit.addresses` 取回 hub 预先分配的地址，再 `unit.register`；`work_id` 由
+`AgentSupervisor.fresh_work_id()` 生成，避免复用历史 roster id。
 * 心跳：每 `agents.heartbeat_s` 一次 `unit.heartbeat`。
 * 循环上限 `agents.max_steps`（默认 32）。lead 在容量满/工人尚在启动时不会直接
   结束，而是冷却 → 重新 `task.list` → 重试派工，直到没有 todo/doing 才交回人工评审。
@@ -672,14 +771,16 @@ connect(sys.rpc) → unit.allocate → bind own rpc/events → unit.register
 工具一律经过 `ToolExecutor`：
 
 * 路径限制在项目 workspace（`resolve()` 后校验）；`..` 逃逸直接拒绝；
-* shell 用 `asyncio.create_subprocess_shell`，cwd 限制、超时、
-  环境变量白名单（不传 `SFO_LLM_API_KEY`）；
+  只读（attached-ro）项目里 `fs.write`/`fs.delete`/`shell.exec` 在执行器就拒绝；
+* shell 用 `wrap_shell_command`（按 `security.sandbox` 包装），cwd 限制、超时、
+  环境变量剔除密钥类变量（不传 `SFO_LLM_API_KEY` 等）；
 * 输出截断到 20KB，完整输出写 `artifacts/<tool>-<ts>.log`；
 * 每次调用发 `tool.invoked` / `tool.result`。
 
 工具清单：`fs.read/list/write/delete`、`shell.exec`、`net.fetch`、
-`task.update/artifact/note`、`project.update`、`agent.spawn/kill`、
-`event.query`、`memory.get/set`、`unit.list`。
+`capability.call`、`task.create/list/update/artifact/note`、
+`project.get/health/update/archive/delete`、`agent.spawn/kill/list`、
+`event.query`、`memory.get/list/set`、`unit.list`、`wait`。
 
 ### 8.4 大脑（ai/）
 
@@ -700,8 +801,9 @@ class Brain(Protocol):
   文本 JSON 回退两条解析路径都回译成内部名，执行入口 `get_tool` 也接受
   两种写法；真正未知的工具仍报错并列出可用工具。
 * 助手对话：provider=mock 时用规则意图（查状态/建项目/派工/审批提示）；
-  provider=openai 时不限一轮，而是原生 tool_calls 的多步循环（§6.4），
-  工具走 operator 目录：不进审批队列，但每次调用都写 `operator.action`。
+  其他 provider 走原生 tool_calls 的多步循环（步数/重复/结果上限见 §6.4 与
+  `config.operator`），工具走 operator 目录：不进审批队列，但每次调用都写
+  `operator.action`。
 
 ### 8.5 Agent 对话（per-agent conversation）
 
@@ -733,6 +835,31 @@ class Brain(Protocol):
   worker 正在执行任务，对话轮不会替它领取 task；两者对同一 workspace/任务的写操作
   由审批/规则和人工协调。
 
+### 8.6 pi Agent（可选，Posture A）
+
+`pi_agent/` 扩展把本机 pi CLI 的 `--mode rpc` 子进程接到控制台「pi Agent」屏；
+它默认关闭（`pi.enabled=false`），与工人 Agent / 能力目录相互独立。
+
+* **进程模型**：`PiRuntime` 按项目惰性拉起一个 `pi --mode rpc`（cwd = 项目
+  workspace，`--session-dir <state>/pi/<project_id>`）；`max_processes`（默认 4）
+  满时按 LRU 淘汰，`session_ttl_s`（默认 1800s）回收空闲进程（busy 中不回收）。
+  stdin/stdout 走严格 JSONL（只按 LF 分帧），stderr 只做诊断；握手用 `get_state`。
+* **会话续接**：`active-session.json` 记录当前会话；进程回收/重启后优先续接该
+  会话，没有标记时回退到最新非空 `.jsonl`；坏会话文件告警后以新会话兜底。
+* **姿态 A**：pi 自己的工具在 workspace 里直接执行，**不经过 `approval.0`**；
+  SFO 通过 `bridge.translate` 把 `tool_execution_start/end` 投影成持久的
+  `pi.tool.start` / `pi.tool.end` 审计事件（`_clip` 到 4000 字符），流式
+  `pi.delta` / `pi.thinking.delta` / `pi.tool.delta` 为 ephemeral。写路由只允许
+  operator，读路由登录可读。
+* **首屏行为**：`GET /api/pi/state` 经 `_forward→PiRuntime.command→acquire`，
+  进程不存在时会**有意**拉起并握手，因此打开 pi 屏就能看到 PID。
+* **生命周期**：`PiExtension.on_project_closed` 由 `App.archive_project`/
+  `delete_project`/`complete_project` 经 `extensions.notify_project_closed` 调用，
+  停止该项目的 pi 进程（删除时在清 workspace 前）；`POST /api/pi/stop` 可手动停止；
+  `stop_all()` 在 hub 正常关闭时执行。硬杀 hub（SIGKILL）仍可能留下孤儿 pi 进程。
+* **模块**：`pi_agent/runtime.py::PiRuntime`、`pi_agent/bridge.py::translate`、
+  `pi_agent/api.py::PiExtension`、`config.py::PiCfg`；路由与界面见 `docs/team/pi.md`。
+
 ---
 
 ## 9. Web 与 UI
@@ -742,68 +869,118 @@ class Brain(Protocol):
 `web.host` 默认 `127.0.0.1`；配置层拒绝 `0.0.0.0`、`::`、`*`、空值以及任何非
 loopback 地址，除非显式设置 `web.allow_remote = true`（CLI 对应
 `--allow-remote`）。`transport.host` 同理，但由独立的 `transport.allow_remote`
-控制，二者互不放行。TLS 监听是 Phase 5，`web.tls_cert`/`web.tls_key` 目前只做
-配对校验；远程明文部署必须置于 SSH 隧道或 TLS 终止反代之后。Host/Origin 白名单
-（§5.1.4）是请求层准入，不能替代监听地址策略。
+控制，二者互不放行。**TLS 监听已实现**：`web.tls_cert` 与 `web.tls_key` 同时
+给出时控制台直接用 HTTPS 监听（`web.tls_min_version` 默认 TLSv1.2，cookie 自动加
+`Secure`）；非 loopback 且未配 TLS 会在启动日志与 `server.security_notes` 告警，
+远程部署仍建议置于 SSH 隧道/带鉴权反代/TLS 之后。Host/Origin 白名单是请求层准入，
+不能替代监听地址策略。
 
 统一响应：`{"ok": true, "data": ...}` / `{"ok": false, "error": {...}}`。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/healthz` | 匿名存活探针（systemd/监控用；只返回 status/transport，不含项目数据） |
-| GET | `/api/health` | 存活（需认证；含版本/uptime/unit 统计） |
-| GET | `/api/state` | 快照：sys/units/projects/agents/approvals/rules/events/chat/chat_threads/chat_active_thread_id/stats/config |
-| GET | `/api/events/stream?since=<seq>` | SSE，事件流 + 心跳 |
+| GET | `/api/health` | 存活（需认证；版本/uptime/units + eventlog/leases/extensions 健康；不健康时 503） |
+| GET | `/api/state` | 快照：sys/units/projects/agents/leases/approvals/rules/events(尾 80)/chat(80)/chat_threads/chat_active_thread_id/context/stats/config |
+| GET | `/api/events` | 事件查询：`since`/`limit`/`project_id`/`types`/`source`/`agent_id`/`since_ts`/`until_ts` |
+| GET | `/api/console` | 审计/事件控制台（过滤 + 有界历史扫描） |
+| GET | `/api/events/stream` | SSE：`since`（>0 增量，0=内存尾窗口）、`limit`、`heartbeat`（1–300s），发送前校验并受 `web.sse_max_clients` 限制 |
 | POST | `/api/chat` | `{text, thread_id?}` → `{message_id, message, thread, active_thread_id}`，回复走 SSE |
-| GET | `/api/chat?thread_id=&limit=` | 指定/当前话题的历史消息 + `busy` / `thread` |
+| GET | `/api/chat?thread_id=&limit=` | 指定/当前话题的历史消息（`limit` 默认 100、最大 200）+ `busy` / `thread` |
 | POST | `/api/chat/cancel` | `{thread_id?}` 停止当前/指定话题的回复 |
 | GET/POST | `/api/chat/threads` | 话题列表（含归档/忙碌/当前标记）/ 新建 `{title?}`（自动设为当前） |
 | POST | `/api/chat/threads/{id}/activate` | 切换当前话题 |
 | PATCH | `/api/chat/threads/{id}` | `{title?}` 重命名；`{archived?}` 归档/恢复 |
 | DELETE | `/api/chat/threads/{id}` | 删除话题（忙时 409；当前话题自动切换） |
 | GET/POST | `/api/projects` | 列表 / 创建 `{name, goal}` |
+| POST | `/api/projects/attach`、`/api/projects/open` | 接入已有目录 `{path, name?, goal?, allow_writes?}`；默认只读、不写骨架 |
 | GET/PATCH | `/api/projects/{id}` | 详情 / 更新（status, brief） |
-| POST | `/api/projects/{id}/archive` | 归档（杀 Agent） |
+| POST | `/api/projects/{id}/archive` | 归档（杀 Agent、停 pi、取消审批、释放租约） |
+| POST | `/api/projects/{id}/access` | `{allow_writes}` 切换 attached-ro/rw |
+| DELETE/POST | `/api/projects/{id}`、`/api/projects/{id}/delete` | 删除项目（需 `confirm`=项目名/id；外部目录永不删） |
+| POST | `/api/projects/{id}/complete`、`/api/system/complete/{id}` | 人工确认项目完成（停 Agent/pi） |
+| GET | `/api/projects/{id}/healthcheck` | 入住自检报告（`ready`/`checks`/`fix`/`agents.active` 等） |
+| POST | `/api/projects/{id}/onboard` | 幂等重放骨架 + 种子任务 + 记忆（显式写文件） |
 | GET/POST | `/api/projects/{id}/tasks` | 任务列表 / 创建 |
 | PATCH | `/api/tasks/{id}` | 更新状态/说明/优先级 |
-| GET | `/api/approvals` | 待审批 + 历史 |
+| POST | `/api/tasks/{id}/note`、`/api/tasks/{id}/check` | 追加备注 / 勾选验收项 |
+| GET | `/api/approvals` | 待审批列表 + 最近超时队列 `timeouts`（20 条） |
+| GET | `/api/approvals/{id}` | 单个审批详情（含受限的完整 preview） |
 | POST | `/api/approvals/{id}/decide` | `{decision: allow|deny, mode: once|session|always, note}` |
 | GET/POST | `/api/rules` | 规则列表 / 新建 |
 | DELETE | `/api/rules/{id}` | 删规则 |
-| GET | `/api/units` | 单元列表 |
-| POST | `/api/units/{id}/kill` | 杀单元 |
+| GET | `/api/permissions` | 只读权限视图：`project_id`/`agent_id`（角色、默认结果、规则相关性、待审批；viewer 可读） |
+| GET | `/api/units`、`/api/units/summary`、`/api/units/{id}` | 单元列表 / 汇总 / 描述符 + 依赖图 + 最近状态事件 |
+| POST | `/api/units/{id}/probe`、`/api/units/{id}/actions`、`/api/units/{id}/kill` | 探针 / 描述符声明的动作（probe/restart/disable/enable/drain/undrain）/ 终止 |
 | GET | `/api/agents` | Agent 列表 |
 | POST | `/api/agents` | `{role, project_id, task_id?}` 手动派工 |
+| GET | `/api/agents/queue`、POST `/api/agents/queue/{id}/cancel` | 派工队列 / 取消排队项 |
 | DELETE | `/api/agents/{id}` | 杀 Agent |
 | GET | `/api/agents/{id}/chat` | 该 Agent 的线程 + 实时 `draft`（工具卡/typing） |
 | POST | `/api/agents/{id}/chat` | `{text}` → 202，回复走 `agent.chat.*` SSE |
 | POST | `/api/agents/{id}/chat/cancel` | 停止当前轮并拒绝该轮的待审批 |
 | DELETE | `/api/agents/{id}/chat` | 清空该 Agent 的线程 |
-| GET/PATCH | `/api/config` | 系统设置 |
+| GET | `/api/llm/test`、`/api/llm/usage`、`/api/llm/models` | 测试连接 / token 用量与成本 / 可用模型（`/api/llm/test` 也接受 POST） |
+| GET/PATCH | `/api/config` | 系统设置（secret 脱敏；PATCH 回 `***` 还原当前值） |
+| GET | `/api/leases` | 活跃租约 |
+| GET | `/api/projects/{id}/git` | attached-rw 的 git 分支/HEAD/提交/diff 摘要（只读） |
+| POST | `/api/projects/{id}/git/rollback` | 回滚到 ref（operator；脏工作区需 `force`，否则 409） |
+| GET | `/api/capabilities` | 能力目录（`type=tool|skill|plugin|mcp_tool`，`project_id`） |
+| GET | `/api/skills` | Skill 列表 |
+| POST | `/api/skills/{id}/enable`、`/api/skills/{id}/disable` | 全局或项目级启用/停用（operator） |
+| GET | `/api/plugins` | 受信 in-process 插件列表 |
+| POST | `/api/plugins/{id}/load`、`/api/plugins/{id}/unload` | 热加载 / 卸载（operator） |
+| GET | `/api/mcp/servers` | MCP server 列表 |
+| POST | `/api/mcp/servers/{name}/connect`、`/api/mcp/servers/{name}/disconnect` | 连接 / 断开（operator） |
+| GET | `/api/mcp/tools` | MCP 工具列表 |
+| POST | `/api/mcp/call` | 调用 MCP 工具（走审批/审计） |
 | GET | `/api/autonomy`、`/api/autonomy/status` | 自治：策略/计数/findings/报告/历史/派工与审批记录 |
 | POST | `/api/autonomy/patrol` | `{dry_run?}` 立即巡一轮（operator） |
 | PATCH | `/api/autonomy/policy` | 局部自治策略，校验+持久化+热生效（operator） |
-| GET | `/api/console` | 审计/事件（按类型过滤） |
-| POST | `/api/system/complete/{project_id}` | 人工确认项目完成 |
+| POST | `/api/pi/command`、`/api/pi/stop`、`/api/pi/ui/respond` | pi：转发 RPC 命令 / 停止项目进程 / 回应 UI 请求（operator；`command` 拒绝 `extension_ui_response`） |
+| GET | `/api/pi/state`、`/api/pi/thread`、`/api/pi/models`、`/api/pi/status` | pi：`get_state`（首屏会拉起进程）/ 权威消息 / 模型 / runtime 表（已登录） |
+| GET/POST/DELETE | `/api/sessions`、`/api/sessions/rotate`、`/api/sessions/{id}`、`/api/logout` | 服务端会话列表 / 轮换 cookie / 撤销 / 登出 |
+| GET | `/api/metrics` | Prometheus 文本格式（需认证） |
+| POST | `/api/notifications/test` | 发送一条测试 webhook 通知（operator） |
+| GET | `/api/discovery/peers` | mDNS 发现的节点（`cluster.discovery=mdns` 时） |
 
-SSE 帧：`data: <EventRecord JSON>\n\n`；每 15s 一行 `: ping\n\n`。
-前端断线用 `since=lastSeq` 重连补齐。
+SSE 帧：`data: <EventRecord JSON>\n\n`，建连先发 `retry: 2000`；每 `web.sse_heartbeat_s`
+（默认 15s）一行 `: ping\n\n`。`since=0` 回放内存尾窗口（可能含 ephemeral），
+`since>0` 按 `EventLog.since` 增量；前端断开后用 `since=lastSeq` 重连补齐，并在
+首次启动时先取 `/api/state` 快照、快照到位前忽略 `chat.*` 事件。
+扩展路由来自 `extensions.py` 的 `routes()`；viewer 角色在 server 层对非 GET/HEAD
+请求统一 403（`/api/logout` 除外）。
 
 ### 9.2 UI 结构（手机 OS 隐喻）
 
-* **状态栏**：系统名、host、在线单元数、租约数、待审批徽标、时钟。
-* **主界面**：左侧/主区 **对话框**（首屏就是能说话），
-  右侧/下区 **工作面板**（项目卡片、Agent 花名册、实时事件）。
-* **Dock**：项目、Agent、单元、审批、自治、事件、设置。
-* **App 窗口**：从底部升起的面板；可关闭、可切换。
-* **项目卡片**：名称、状态、进度环、当前任务、在岗工人、最近活动、待审批数。
-  点击进入详情：任务看板（todo/doing/review/done）、产物、Agent、事件、里程碑。
-* **审批中心**：待审批卡片（风险色、capability、scope、preview、理由、TTL 倒计时），
-  一键 `允许一次 / 允许 1 小时 / 总是允许 / 拒绝`；规则编辑器；审计时间线。
-* **设置**：常规、网络与传输（ipc/tcp、单元地址）、AI（provider/model）、
-  安全（默认策略、审批 TTL、规则）、存储（路径、事件日志大小）、关于。
-* **视觉**：深色、圆角、细边框、低饱和渐变、等宽字体显示地址/id；
-  动效只用于状态变化，不做装饰性动画。
+* **路由与导航**：`webui/src/shell/manifest.ts` 注册九个屏，分三组：
+  工作区「对话 / 项目 / Agent / pi Agent」、平台「单元 / 审批 / 事件 / 自治」、
+  系统「设置」。深链 `#agent/<id>`、`#/projects/<id>`、`#/pi/<project>` 可用。
+* **状态栏**：系统名、host、在线单元数、租约数、待审批徽标、时间/主题/语言。
+* **主界面（对话）**：首屏是对话框 + 右侧「现场」面板（项目卡片、在岗 Agent、
+  当前话题上下文用量、实时事件）；现场面板过滤 `*.delta`/typing、巡检心跳
+  （`autonomy.patrol.*`）与 `lease.renewed` 等噪声。
+* **项目**：列表（状态/进度/任务计数、创建、接入已有目录）与详情（任务看板、
+  依赖图、Git 面板、健康检查、Agent 权限区块、归档 / 永久删除二次确认）。
+* **Agent**：花名册（按项目分组、角色/状态过滤、派工）与单 Agent 对话
+  （角色工具、现场、权限卡、停止/清空）。
+* **pi Agent**：`#/pi` 选项目，`#/pi/<project>` 显示 pi 会话、工具卡、现场与
+  模型/压缩/刷新/结束进程操作；viewer 隐藏输入框且后端写路由 403。
+* **单元**：分层进程表（system/service/worker）、描述符抽屉、requires/wants 依赖图
+  （固定布局）、最近事件、probe/restart/disable/enable/drain/undrain。
+* **审批**：待审批卡片（风险色、capability、scope、preview、理由、TTL 倒计时），
+  一键 `允许一次 / 允许 1 小时 / 总是允许 / 拒绝`；**放行规则编辑器在本屏**；
+  最近审批超时横幅（来自 `GET /api/approvals.timeouts` 与 `approval.timeout` SSE，
+  同时弹 toast）；已决定审计时间线。
+* **事件**：实时事件流（类型 / 项目 / 搜索 / 暂停跟随 / 行内展开原始 JSON）；
+  默认隐藏 `autonomy.patrol.*` 巡检心跳，可显式打开开关。
+* **自治**：巡检发现、自主派工、代理审批理由；开关/模式/配额/能力白名单；
+  一键巡检与急停。
+* **设置**：五个 tab —— 常规（系统信息、语言、主题）、安全（默认策略、审批 TTL、
+  会话撤销/轮换/登出）、AI（用量、预算、路由、JSON 编辑）、助手（`operator` 步数、
+  重复调用、Shell 白名单/超时/沙箱、`allow_shell`）、能力（Skills、Plugins、MCP）。
+* **视觉**：React 19 + Astryx；深色/浅色/跟随系统、中英双语、窄屏单列；动效只用于
+  状态变化，不做装饰性动画；`webui/src/ui/Placeholder.tsx` 等未使用占位已清理。
 
 ---
 
@@ -811,20 +988,43 @@ SSE 帧：`data: <EventRecord JSON>\n\n`；每 15s 一行 `: ping\n\n`。
 
 优先级：内置默认 < `<state>/config.json` < 环境变量。
 环境变量：`SFO_ROOT`、`SFO_STATE_DIR`、`SFO_WEB_PORT`、`SFO_TRANSPORT_MODE`、
-`SFO_LLM_PROVIDER`、`SFO_LLM_BASE_URL`、`SFO_LLM_MODEL`、`SFO_LLM_API_KEY`。
+`SFO_LLM_PROVIDER`、`SFO_LLM_BASE_URL`、`SFO_LLM_MODEL`、`SFO_LLM_API_KEY`、
+`SFO_STORAGE_BACKEND`、`SFO_STORAGE_SQLITE_PATH`、`SFO_EVENTLOG_ROTATE_BYTES`、
+`SFO_EVENTLOG_ROTATE_KEEP`、`SFO_LEASE_FENCING`、`SFO_LEASE_FENCING_PATH`、
+`SFO_LEASE_CLOCK_SKEW_S`、`SFO_NODE_ID`。
 
 默认：ipc、web 17800、mock LLM、心跳 2s、离线 8s、审批 TTL 300s、
-沙箱 off、TLS off、mDNS off、storage json、lease fencing on。
+沙箱 off、TLS 未配证书时关闭（配证书即 HTTPS）、mDNS off、storage json、
+lease fencing on、autonomy 全关、pi 关闭、operator 步数 12。
 所有运行期文件都在 `<repo>/.stackflowos/` 下。
+（例外：系统助手 `shell.exec` 的日志写到仓库根 `logs/operator/`，已 gitignore；
+它不在 state 目录内，也不进 `sfo backup`。）
 
 新增 section（校验在 `config.py::_validate_section`）：
 
-* `web`：`tls_cert/tls_key/tls_min_version/launch_token_single_use/session_max/users[]`
-* `security`：`sandbox/sandbox_allow_network/sandbox_tmp_mb/workspace_git/
-  workspace_git_commit/audit_redact/audit_max_field_chars/net_pin_dns`
+* `system`：`name/host_label/language`
+* `web`：`host/port/allow_remote/trusted_hosts/sse_heartbeat_s/sse_max_clients/
+  cookie_ttl_days/tls_cert/tls_key/tls_min_version/launch_token_single_use/
+  session_max/users[]`
+* `security`：`auto_allow_low/medium_default/high_default/approval_ttl_s/grant_ttl_s/
+  shell_timeout_s/shell_max_timeout_s/shell_log_max_bytes/allow_shell/
+  allow_private_network/max_preview_chars/preview_store_chars/memory_max_bytes/
+  memory_max_total_bytes/memory_max_projects/sandbox/sandbox_allow_network/
+  sandbox_tmp_mb/workspace_git/workspace_git_commit/audit_redact/
+  audit_max_field_chars/net_pin_dns`
+* `operator`：`max_tool_steps`（0–64，默认 12，0=不限）、`repeat_call_limit`
+  （0–10，默认 1）、`shell_commands[]`（非空白名单）、`shell_timeout_s`、
+  `shell_max_output_bytes`（1024–16MB）、`max_tool_result_chars`（1024–1MB）
 * `llm`：`stream/rpm/tpm/max_concurrency/max_context_tokens/project_token_budget/
+  price_per_1k_input/price_per_1k_output/circuit_threshold/circuit_cooldown_s/
   fallback[]/routes[]/retries/retry_backoff_s`
-* `agents`：`task_timeout_s/max_tool_calls_per_task/queue_max/config_reload_s`
+* `agents`：`heartbeat_s/offline_after_s/max_workers/max_steps/task_poll_s/
+  auto_spawn_project_lead/aggregator_interval_s/restart_limit/restart_window_s/
+  task_timeout_s/max_tool_calls_per_task/queue_max/config_reload_s/
+  context_backend/context_path/context_max_tokens/context_compact_at/
+  context_keep_tail/roster_retention_days`
+* `pi`：`enabled/command[]/node/args[]/provider/model/session_ttl_s/max_processes/
+  startup_timeout_s/command_timeout_s/env{}`（默认关闭；`env` 按密钥脱敏）
 * `autonomy`：`enabled/interval_s/on_start/report_keep/task_idle_s/
   approval_age_s/failure_window_s/failure_threshold/dispatch_mode/
   dispatch_max_agents/dispatch_max_tasks_per_hour/dispatch_max_spawns_per_hour/
@@ -833,7 +1033,17 @@ SSE 帧：`data: <EventRecord JSON>\n\n`；每 15s 一行 `: ping\n\n`。
   approve_deny_cooldown_s/approve_max_agents_per_project/approve_shell/
   approve_shell_patterns[]/approve_domains[]`（默认全关；硬件拒绝删除/系统/项目
   管理类能力进入自动审批白名单）
-* `skills`、`plugins`、`mcp`、`observability`、`storage`、`cluster`
+* `skills`：`dirs/enabled/inject_max_chars/inject_max_tokens/max_skills`
+* `plugins`：`dirs/enabled/max_plugins/allow_untrusted`（当前仅 trusted in-process）
+* `mcp`：`servers[]/call_timeout_s/max_servers/max_tools`
+* `observability`：`metrics_enabled/webhooks[]/notify_events[]/notify_timeout_s/
+  log_rotate_bytes/log_rotate_keep/backup_keep`；`notify_events` 默认
+  `approval.requested/approval.expired/approval.timeout/failure.detected/
+  agent.failed/sys.booted/sys.shutdown`
+* `storage`：`backend/sqlite_path/eventlog_rotate_bytes/eventlog_rotate_keep/
+  tmp_keep_days`
+* `cluster`：`discovery/service_type/advertise/standby/standby_poll_s/
+  lease_fencing/lease_clock_skew_s`
 * `/api/config` 对 `api_key/token/secret/password/authorization` 等返回 `***`；
   PATCH 回传 `***` 时由 `Config.apply` 还原为当前值，不会把掩码写盘。
 
@@ -843,52 +1053,66 @@ SSE 帧：`data: <EventRecord JSON>\n\n`；每 15s 一行 `: ping\n\n`。
 
 ```
 stackflowos/
-  protocol.py errors.py config.py cli.py app.py
-  util/            jsonio/logging（完成）
-  kernel/          context/events/service（完成）
-  transport/       address.py nng.py           [A]
-  l2/              registry.py leases.py failure.py scheduler.py eventlog.py   [B]
-  security/        capabilities.py policy.py approvals.py   [B]
-  projects/        models.py store.py          [C]
-  agents/          models.py roles.py tools.py brain.py runner.py supervisor.py api.py [C]
-  ai/              llm.py prompts.py           [C]
-  session/         chat.py agent_chat.py       [C/lead]
-  app.py           sys 单元装配（RPC 动作表 + 服务接线）           [lead]
-  units/           worker.py（每 Agent 一进程）                    [lead]
-  session/         chat.py（系统助手对话、流式）                      [lead]
-  session/         agent_chat.py（每个 Agent 的对话与工具轮）          [lead]
-  web/             server.py api.py            [D/lead]
-  webassets/       index.html assets/          [D] 构建产物（hub 直接托管）
-  extensions.py    optional subsystem loader (build/start/stop/units/routes)
-  capabilities.py  unified capability catalogue
-  skills/          SkillRegistry + manifest validation + injection
-  plugins/         PluginLoader (in-process Cordis apply)
-  mcp/             MCP stdio host + routes
-  units/control.py UnitController (probes/actions/deps/UnitClient)
-  observability/   Prometheus metrics, webhook notifications, backup
-  storage/         JSON/SQLite backends + migration
-  transport/       discovery.py (mDNS) / zmq_bridge.py (optional pyzmq)
-  deploy/          Dockerfile, systemd user unit, deploy README
-webui/             React 19 + Astryx 控制台源码（Vite，构建到 webassets）
-tests/
+  protocol.py errors.py config.py cli.py app.py worker.py
+  permission_view.py         只读权限视图（/api/permissions）
+  capabilities.py            能力目录（tool/skill/plugin/mcp_tool 聚合）
+  memory.py                  项目记忆（JSON 或 SQLite backend）
+  extensions.py              可选子系统加载器 + on_config/on_project_closed 契约
+  util/                      jsonio/logging/redact/net 等
+  kernel/                    context/events/service（Cordis 风格 L1）
+  transport/                 address.py nng.py（L0）/ discovery.py（mDNS）/ zmq_bridge.py（可选 pyzmq）
+  l2/                        registry.py leases.py failure.py scheduler.py eventlog.py
+  security/                  capabilities.py policy.py approvals.py rpc_auth.py sandbox.py
+                             sessions.py control.py plugin_audit.py
+  projects/                  models.py store.py onboarding.py health.py
+  agents/                    models.py roles.py tools.py brain.py runner.py supervisor.py
+                             context.py sandbox.py queue.py hotreload.py extension.py
+                             api.py git_api.py workspace_git.py templates.py
+  ai/                        llm.py providers.py prompts.py telemetry.py limits.py context.py llm_api.py
+  autonomy/                  service.py api.py patrol.py dispatcher.py guardian.py models.py
+  session/                   chat.py chat_context.py agent_chat.py operator.py shell.py
+  pi_agent/                  runtime.py bridge.py api.py（pi --mode rpc，Posture A）
+  units/                     worker.py（每 Agent 一进程）/ control.py（探针/动作/依赖/UnitClient）
+  web/                       server.py api.py auth.py
+  webassets/                 index.html assets/（构建产物，hub 直接托管）
+  skills/                    SkillRegistry + manifest 校验 + prompt 注入 / routes
+  plugins/                   PluginLoader（受信 in-process Cordis apply）/ routes
+  mcp/                       MCP stdio host / client / routes
+  observability/             metrics.py notifications.py backup.py logging.py
+  storage/                   JSON/SQLite backend + migrate.py + consistency.py
+  deploy/                    Dockerfile、stackflowos.service（安装为 stackflowos-hub.service）、
+                             stackflowos-backup.service/.timer、README
+webui/                       React 19 + Astryx 源码（Vite；构建到 webassets）；
+                             tests/ 为 node:test 行为测试
+tests/                       后端 unittest 风格用例（pytest 运行）
 ```
 
 ---
 
 ## 12. 测试
 
-* 全部用 stdlib `unittest`（不装 pytest）：`python3 -m unittest discover -s tests -v`。
-* 每个模块自带单测；异步用 `unittest.IsolatedAsyncioTestCase`。
+* 用例以 stdlib `unittest` 风格编写，由 **pytest** 运行；当前全量约 **1700 用例**，
+  精确 passed/skipped 见 `docs/worklog.md` 2026-12-17 当日记录。
+  仓库自带 `.venv`（已装 pytest 9.2 + pynng + pytest-subtests）；统一入口
+  `scripts/test-report.sh` 按 `$SFO_PYTHON` → `.venv/bin/python` →
+  `/tmp/sfo-venv/bin/python` → `python3` 选解释器，并汇总 skip 原因。
+* 每个模块自带单测；异步用 `unittest.IsolatedAsyncioTestCase`；`tests/conftest.py`
+  提供临时目录/IPC 路径 helper 与测试隔离。
 * 集成测试：真实起 hub + worker 子进程（ipc 与 tcp 各一遍），
   验证：注册/心跳/租约/审批/任务完成/事件落盘/Web API/SSE；
   以及 SIGKILL 一个工人后：offline 检测 → 租约释放 → 失败域重启替代。
-* 当前 `python3 -m unittest discover -s tests -t .` 为 263 个测试。
+* 前端：`cd webui && npm test`（node:test：`pi-event-window.test.mjs` 与 store
+  行为测试）；`npm run typecheck` / `npm run build` / `scripts/build_webui.sh` 做类型与
+  构建门禁；其余前端契约由 `tests/test_front_*.py` 覆盖。
 * IPC 测试的临时目录放在浅层系统临时目录（`$TMPDIR/sfo-tests`，可用 `SFO_TEST_TMPDIR`
   覆盖），不放在仓库内：unix socket 路径受 `sockaddr_un` 上限约束（代码自设
   `MAX_IPC_PATH_BYTES = 100`）。若检出路径仍使套接字路径超限，测试以明确原因 skip，
   而不是失败。
+* 需要宿主能力的用例（Landlock、`SFO_TEST_MDNS=1`、pyzmq、openssl、IPv6、git、
+  POSIX 进程组、pytest-subtests）在条件不满足时明确 skip；清单见
+  `docs/known-limitations.md` 第 15 条。
 
-## 13. 非目标 / 长期项（更新于 2026-11-24）
+## 13. 非目标 / 长期项（更新于 2026-12-17）
 
 * **多 hub 强一致**：只做同状态目录冷备（`cluster.standby`），没有选主/quorum/分片。
 * **完整容器沙箱/独立 worker 用户**：Landlock/bwrap 已接入，但同 OS 用户仍是边界；
@@ -903,6 +1127,10 @@ tests/
 * **worker LLM usage 汇总**：hub 侧 chat/agent-chat 已持久化；worker 进程内的
   usage 目前只在其本地 runtime，未回传 hub。
 * **大规模调度**：单 hub，租约语义优先于吞吐。
+* **操作员 shell 的加固与 pi Posture B**：operator shell 仍不进审批、模型可见原始
+  stdout；pi 工具调用挂 SFO 审批（Posture B）与 pi 计费未排期。
+* **多话题存储扩容**：仍为 JSON 整文件重写；未做分片/增量持久化或跨标签页
+  独立 active 话题。
 
 ---
 
@@ -931,25 +1159,53 @@ tests/
    （`fs.read`）失败会写失败备注并把任务退回 `todo`、以 blocked 结束，
    不会把失败判成“通过”。真实模型用 `LLMBrain`，动作协议是 JSON tool call。
 8. **Chat 助手**：`mock` provider 下是确定性意图（状态/建项目/审批/帮助）；
-   `openai` provider 下把实时状态放进 system prompt，工具调用仍走审批口。
-9. **Web**：SSE 断线按 `since` 续传；静态页支持 `?no-sse=1` 快照模式（截图/测试用）。
+   其他 provider 走 operator 工具循环（上限见 §6.4 与 `operator.*` 配置），
+   实时状态放进 system prompt；工具调用不进审批，但写 `operator.action` 审计。
+9. **Web**：SSE 断线按 `since` 续传；首屏先取 `/api/state` 快照再连 SSE（快照前
+   丢弃 `chat.*`）；静态页支持 `?no-sse=1` 快照模式（截图/测试用）。
 10. **测试目录**：IPC socket 受 ~100 字节路径限制，集成测试把 state_dir 放在
     浅层临时目录；正常仓库路径 `<repo>/.stackflowos/run` 足够短。
 11. **Agent 对话是 hub 侧会话**：`session/agent_chat.py` 让已结束的 Agent 仍可被
     对话调用；工具经合成 unit principal 走同一作用域/审批路径，但不运行在独立
     worker 进程里。若要“每轮对话一个进程”的强隔离，是后续独立设计。
+12. **操作员工具与 Shell 的落地细节**：`OperatorTools._shell_exec` 的 cwd 限定在
+    仓库根内、超时/取消杀进程组、stdout/stderr 各按配置封顶、密钥环境变量剔除，
+    日志写 `<repo>/logs/operator/<date>.log`；`operator.action` 记录脱敏/截断后的
+    参数与结果。模型回灌看到的 stdout 是原始输出（截断后），不经过审计脱敏——
+    这是 `docs/known-limitations.md` 第 6 条登记的现状。
+13. **`event.query` 的零时间戳/空游标**：`since_ts=0`/`until_ts=0` 视为未设置；
+    无有效 `since` 且无正时间边界时，`event.query`（Agent 工具与操作员工具一致）
+    传 `latest=true`，hub 返回最近 N 条（旧→新）；`since>0` 仍保持增量语义；
+    两者都支持过滤参数。
+14. **进程回收、清理与生命周期**：supervisor watchdog 周期调用 `reap_exited()`
+    （即使 `task_timeout_s<=0` 也运行），回收自然退出的 worker 并关闭日志 fd；
+    `prune_finished(keep_days=...)` 清理超期终态 roster；启动时清理过期 `tmp/`；
+    `unit.allocate` 用 `fresh_work_id()` 跳过历史 id；归档/删除/完成项目通过
+    `notify_project_closed` 停 pi 进程（删除时在清 workspace 前）。
+15. **备份覆盖**：`_INCLUDE_ENTRIES` 含 `config.json/state/projects/events/
+    agent-context.db(-wal|-shm)/pi`，排除 `run/tmp/logs/backups`；仓库根
+    `logs/operator/` 不在归档内。`restore` 整树替换 state，`force` 先自动备份；
+    归档位于 state 内时通过 hardlink 保留。`deploy/` 提供每日 backup timer。
+16. **多话题持久化**：`chat.json` v2 只写 `threads` + `active_thread_id`（紧凑 JSON，
+    无顶层镜像）；每话题 200 条、总话题软上限 100（自动兜底 +1）；损坏文件隔离为
+    `chat.json.corrupt-<ts>`；旧 v1/带镜像旧 v2 可迁移；>4000 字当前用户消息只注入
+    一次；>8000 字输入在 `send_user` 截断。
+17. **健康检查口径**：attached 项目缺骨架只 `warn`，`fix` 不再建议对已有目录运行
+    scaffold；`agents.active` 只统计仍阻塞开放任务的 blocked Agent。
+18. **权限视图**：`permission_view._capability_matrix` 把 `capability="*"` 规则计入
+    每个能力行；规则 `scope` 在输出前脱敏（匹配仍用 raw），见第 10 条限制。
 
 
-## 15. 可选子系统扩展（2026-11-24）
+## 15. 可选子系统扩展（更新于 2026-12-17）
 
 hub 是组合根，但不再为每个新能力加分支。`stackflowos/extensions.py` 按顺序
 import 下列模块并调用 `build(app)`：
 
 ```
 capabilities → skills → plugins → mcp → units.control → ai.llm_api →
-agents.extension → autonomy → security.sessions → security.control →
+agents.extension → pi_agent.api → autonomy → security.sessions → security.control →
 observability.metrics → observability.notifications → observability.backup →
-transport.discovery → cluster.standby
+transport.discovery → cluster.standby（模块当前不存在时静默跳过；冷备锁逻辑在 App）
 ```
 
 扩展对象可实现的契约（全部可选）：
@@ -963,8 +1219,9 @@ transport.discovery → cluster.standby
 | `capabilities(kind)` | 能力目录条目（带 provider/available） |
 | `health()` | 进入 `/api/health.extensions` |
 | `async on_config(config)` | 配置热更新后重扫/重连/重建 |
+| `async on_project_closed(project_id, reason)` | 项目归档/删除/完成时释放项目级资源（pi 进程等） |
 
-失败隔离：`build/start/on_config` 抛异常只记录日志并跳过，不会阻止 hub 启动；
+失败隔离：`build/start/on_config/on_project_closed` 抛异常只记录日志并跳过，不会阻止 hub 启动；
 缺失的可选模块静默跳过。非 JSON 响应使用 `web/api.py::WebReply`（Prometheus、
 Set-Cookie）；请求认证角色通过 `web/api.py::current_auth()` 读取，不信任请求头。
 
@@ -983,12 +1240,19 @@ Set-Cookie）；请求认证角色通过 `web/api.py::current_auth()` 读取，�
   做 RPM/TPM/并发/项目预算；`context.py` 做窗口裁剪。
 * **安全**（`security/`）：TLS + 单次 launch token + control socket（0600/
   `SO_PEERCRED`）+ 服务端会话表/角色；`sandbox.py` Landlock/bwrap；`util/net.py`
-  固定 IP fetch；`operator._audit` 脱敏。
+  固定 IP fetch；`operator._audit` 脱敏；`plugin_audit.py` 记录高危插件权限声明
+  （仅审计）。
+* **权限可见性**（`permission_view.py`）：只读投影角色/工具、默认策略、规则相关性、
+  待审批与 Agent 摘要；`GET /api/permissions`；不改变 `PolicyEngine` 判定。
+* **pi Agent**（`pi_agent/`）：`PiRuntime` 进程池/会话续接、`bridge.py` 审计投影、
+  `api.py` 路由与 `pi.0` 单元；Posture A（只审计、不进审批）；项目关闭时停进程。
 * **存储/分布式**（`l2/`、`storage/`、`transport/`）：事件 gzip 轮转 + 跨归档回放；
   SQLite backend（WAL）与迁移 CLI；租约 fencing + 时钟偏移；mDNS 发现；
   可选 pyzmq bridge；`deploy/` 提供容器/systemd。
 * **可观测性**（`observability/`）：Prometheus `/api/metrics`、webhook 通知、
-  tar.gz 备份/安全恢复/事件导出、日志 RotatingFileHandler。
+  tar.gz 备份（含 `agent-context.db` 与 `pi/`，排除 `run/tmp/logs/backups`；`tmp/`
+  由 `cleanup_scratch` 清理）/安全恢复/事件导出、日志 RotatingFileHandler；
+  `deploy/stackflowos-backup.service/.timer` 提供每日备份。
 * **自治**（`autonomy/`）：`autonomy.0` 周期巡检（只读 findings）→ 配额/冷却内
   建任务与派工 → 在人类预授权围栏内逐条代理审批（`mode=once`，
   `decided_by="autonomy:guardian"`）。总闸 `enabled`、派工/审批各自独立模式；

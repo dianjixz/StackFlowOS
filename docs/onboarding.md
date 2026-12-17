@@ -12,9 +12,9 @@
 | 信号 | 实现 | 入口 |
 |---|---|---|
 | 门牌：项目绑定 + workspace 路径 | 项目记录 + `brief.md` | `project.get` / `sfo project health` |
-| 固定目录骨架 | `brief.md` + `tasks/` `artifacts/` `logs/` `tmp/` | `ensure_scaffold` / `sfo project scaffold` |
+| 固定目录骨架（新建托管项目） | `brief.md` + `tasks/` `artifacts/` `logs/` `tmp/` | `ensure_scaffold` / `sfo project scaffold`（已有目录接入不隐式写） |
 | 种子任务 | 「入职自检：复述目标并确认入住条件」 | 看板 / `project.health` |
-| 入职自检 | scope/workspace/骨架/看板/记忆/读预授权/审计 | `project.health` / `GET /api/projects/{id}/healthcheck` |
+| 入职自检 | scope/workspace/骨架/看板/目标与 brief/记忆/读预授权/审计/在岗 | `project.health` / `GET /api/projects/{id}/healthcheck` |
 | 能力白名单 | low 自动放行；写/执行/网络人审 | `PolicyEngine` + `ApprovalBroker` |
 | 事件回放 | append-only 事件流，按 agent/source/type/时间过滤 | `sfo events` / `/api/events` / `event.query` |
 | 记忆初值 | goal/workspace/layout/conventions/glossary | `memory.list` / `memory.get` |
@@ -41,14 +41,16 @@ Agent 的 prompt/LLM 状态里也带 `project.goal`、`project.brief`、`workspa
 接入已有目录（`project.attach`）**不会**写入骨架，也不会创建/复制/删除目录：
 - `attached-ro`：只读；写/执行在 worker 侧直接拒绝。
 - `attached-rw`：可写；仍要经过能力审批。
-- 自检会把「目录骨架缺失」标成 `warn`（不是 `fail`），并给出
-  `sfo project scaffold <id>` 或改为可写接入的修复建议。
-- 显式执行 `sfo project scaffold` / `POST /api/projects/{id}/onboard` 才会写外部
-  目录；`attached-ro` 会拒绝。
+- 即使 `attached-rw`，接入时也以 `write_files=False` 走 onboard，**不会隐式写骨架**；
+  自检会把「目录骨架缺失」标成 `warn`（不是 `fail`），提示"接入已有目录不强制骨架，
+  勿污染仓库"，**不再建议对已有目录运行 `sfo project scaffold`**。
+- 只有操作员显式执行 `sfo project scaffold` / `POST /api/projects/{id}/onboard` 才会
+  写外部目录（`attached-ro` 会拒绝）；对已有目录执行前先确认这确实是你要的改动。
 
 ## 2. 种子任务
 
-项目创建/接入时，如果看板里还没有「入职自检」任务，会写入一条（role=`researcher`）：
+新建/接入项目时，如果看板里还没有「入职自检」任务，会写入一条（role=`researcher`）；
+接入的已有目录只写状态（种子任务 + 记忆），不写 workspace 文件：
 
 1. 调 `project.health`；`ready=false` 就把 `not_ready_reasons` 写进
    `artifacts/onboarding-<pid>.md`，然后 `finish(blocked)`；
@@ -90,18 +92,22 @@ Agent 的 prompt/LLM 状态里也带 `project.goal`、`project.brief`、`workspa
 ```
 
 检查项：`project.scope`、`agent.binding`（Agent 调用时）、`workspace.path`、
-`workspace.write`、`workspace.layout`、`project.goal`、`board.tasks`、
+`workspace.write`、`workspace.layout`、`project.goal`、`project.brief`、`board.tasks`、
 `board.onboarding_task`、`memory.seed`、`policy.reads`、`policy.writes`、
 `policy.shell`、`eventlog.audit`、`agents.active`、`agent.state`。
 `fail` = 未就绪（Agent 会被前置条件卡住）；`warn` = 值得修但不阻塞；
 `checked=false` = 离线调用缺少实时服务，不会误报失败。
+`workspace.layout` 在 `managed` 项目缺骨架时是 `fail`（fix 提示 scaffold）；在
+`attached-ro`/`attached-rw` 项目缺骨架时是 `warn`（fix 提示不要污染已有目录）。
+`agents.active` 只把仍在阻塞开放任务（`todo/doing/review`）的 `blocked` Agent 视为
+告警；任务已结束的历史 blocked 行会被忽略；没有 `task_id` 的 blocked 仍会提示。
 
 ### 命令行（离线，只读状态）
 
 ```bash
 sfo project health p-1          # 人类可读
 sfo project health p-1 --json   # 机器可读
-sfo project scaffold p-1        # 只写 workspace 骨架，不碰 state
+sfo project scaffold p-1        # 只写 workspace 骨架；已有目录接入项目勿随意运行
 ```
 
 离线模式会跳过 Supervisor/实时事件日志检查（标 `unchecked`），并直接读
@@ -150,8 +156,12 @@ sfo events --project p-1 --agent agent-coder-1 --since-ts 1795480000000
 sfo events --types tool,approval --limit 50 --json
 ```
 
-Agent 侧用 `event.query`（同一 `event.since` RPC，带过滤参数）；API 用
-`GET /api/events` / `GET /api/console`。
+Agent 侧与系统助手侧都用 `event.query`（同一 `event.since` RPC，带过滤参数，两者
+口径一致）；API 用 `GET /api/events` / `GET /api/console`。
+`event.query` 未给 `since`/正时间边界时返回**最近** N 条（旧→新排序），`since>0`
+仍按增量返回；
+`since_ts=0`/`until_ts=0` 视为未设置；历史回放受 `EventLog.query` 扫描预算
+（`query_max_scan_records` 默认 100000、`query_max_scan_bytes` 默认 16MB）约束。
 
 ## 6. 记忆初值
 
@@ -198,10 +208,10 @@ Agent 会被直接拒绝（400/409），而不是启动后跑成谜之失败。
 ## 8. 已知边界
 
 - 接入目录的骨架不由系统隐式创建（尊重「接入不修改既有目录」契约）；
-  需要时由操作员显式 `sfo project scaffold` 或 `POST .../onboard`。
+  自检只报 `warn`；不要对已有目录随意运行 `sfo project scaffold`（会实际写文件）。
 - 离线 `sfo project health` 不读实时 Supervisor/事件内存，相关项标 `unchecked`。
-- 事件回放受 `EventLog.query` 的扫描预算约束（默认最多 5000 条/2MB 扫描），
-  更早的归档需先缩小过滤条件。
+- 事件回放受 `EventLog.query` 的扫描预算约束（`query_max_scan_records` /
+  `query_max_scan_bytes`，类属性默认 100000 条 / 16MB），更早的归档需先缩小过滤条件。
 - `blocked` 是 Agent 终态（进程结束），不是自动重试；由 lead/操作员决定补条件后
   重新派工。
 - 记忆是 key/value 小块，不适合放长文档；长内容放 `artifacts/` 或 `logs/`。
@@ -215,8 +225,8 @@ sfo project health p-1
 # 事件回放
 sfo events --project p-1 --agent agent-coder-1 --limit 20
 
-# 全量测试
-/tmp/sfo-venv/bin/python -m pytest -q
+# 全量测试（.venv 已装 pytest + pynng + pytest-subtests；或 ./scripts/test-report.sh）
+.venv/bin/python -m pytest -q
 ```
 
 对应测试：
