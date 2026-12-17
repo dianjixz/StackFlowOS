@@ -47,7 +47,7 @@ from pathlib import Path
 from typing import Any
 
 from ..agents.models import Agent, now_ms
-from ..agents.tools import ToolExecutor, ToolResult, tools_for
+from ..agents.tools import TOOLS, ToolExecutor, ToolResult, tools_for
 from ..ai.llm import (attach_runtime, complete, openai_tool_schemas,
                       supports_native_tools)
 from ..ai.providers import internal_tool_name, provider_tool_name
@@ -691,6 +691,12 @@ class AgentChatService:
                           "_provider_tool": provider_tool_name(call.name)}
             else:
                 action = _parse_action(text)
+                if action is not None:
+                    # Text JSON path: models may echo the wire-safe spelling
+                    # they saw in native schemas (fs_read / shell_exec).  Map
+                    # it back before the allowed-set check; unknown names stay
+                    # untouched and are rejected just below.
+                    action["tool"] = internal_tool_name(action["tool"], allowed)
             if action is not None and action["tool"] in allowed:
                 await self._typing(agent, reply_id, False)
                 record = self._run_tool_record(agent, action, reply_id)
@@ -736,11 +742,20 @@ class AgentChatService:
                 continue
             if action is not None:
                 # Valid JSON but a tool outside this role's set.  Tell the model
-                # instead of pretending it ran.
+                # instead of pretending it ran.  Wire-safe aliases of real
+                # tools are reported by their dotted internal name so the
+                # correction is actionable.
+                requested = str(action.get("tool") or "")
+                internal = internal_tool_name(requested, TOOLS)
+                if internal in TOOLS:
+                    problem = f"工具 {internal!r} 不在你的角色工具集里。"
+                else:
+                    problem = (f"未知工具 {requested!r}：请用带点号的内部名"
+                               "（如 fs.read / shell.exec）。")
                 messages.append({"role": "assistant", "content": text[:2000]})
                 messages.append({"role": "user", "content": (
-                    f"工具 {action['tool']!r} 不在你的角色工具集里。"
-                    f"可用工具：{', '.join(sorted(allowed)) or '无'}。"
+                    problem
+                    + f"可用工具：{', '.join(sorted(allowed)) or '无'}。"
                     "请改用可用工具，或直接用自然语言回答。")})
                 bad_format += 1
                 if bad_format >= 3:

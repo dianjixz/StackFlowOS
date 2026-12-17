@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 from stackflowos.agents.models import Agent
-from stackflowos.agents.tools import ToolExecutor, tools_for
+from stackflowos.agents.tools import ToolExecutor, get_tool, tools_for
 from stackflowos.config import SecurityCfg
 from stackflowos.errors import Denied, NotFound
 from tests.test_agent_tools import FakeSysAPI
@@ -70,6 +70,25 @@ class ReviewerToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call["task_id"], "t-1")
         self.assertEqual(call["name"], "mcp.weather")
         self.assertEqual(call["args"], {"city": "Hangzhou"})
+
+    async def test_capability_call_requests_the_registered_meta_capability(self) -> None:
+        # Regression: the worker used to request approval for the literal
+        # capability ``capability.call``, which was absent from the closed
+        # CAPABILITIES table -> BAD_REQUEST before the hub bridge was reached.
+        spec = get_tool("capability.call")
+        self.assertEqual(spec.capability, "capability.call")
+        from stackflowos.security.capabilities import get_capability
+        self.assertEqual(get_capability(spec.capability).risk, "low")
+
+        result = await self.executor.run(
+            "capability.call", {"name": "mcp.weather"})
+        self.assertTrue(result.ok, result.error)
+        request = self.sys.actions("approval.request")[0]
+        self.assertEqual(request["capability"], "capability.call")
+        self.assertEqual(request["scope"]["name"], "mcp.weather")
+        # The hub bridge is still the one that owns target-capability approval.
+        self.assertEqual(self.sys.actions("capability.call")[0]["name"],
+                         "mcp.weather")
 
     async def test_capability_call_maps_denied_and_missing_bridge(self) -> None:
         self.sys.errors["capability.call"] = Denied("not allowed")

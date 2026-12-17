@@ -297,6 +297,40 @@ class ChatAgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tail["role"], "user")
         self.assertTrue(tail["content"].startswith("工具结果："))
 
+    async def test_legacy_provider_translates_wire_safe_tool_names(self):
+        # The native schema advertises ``unit_list`` while the operator
+        # catalogue uses ``unit.list``.  A model that answers in the legacy
+        # JSON protocol with the wire-safe spelling must still execute.
+        provider = LegacyProvider([
+            '{"tool":"unit_list","args":{}}',
+            "查完了。",
+        ])
+        self.app.chat.provider = provider
+        answer = await self.app.chat._llm_reply("看看单元")
+
+        self.assertIn("查完了", answer)
+        steps = self.events("chat.step")
+        self.assertEqual([row["data"]["tool"] for row in steps], ["unit.list"])
+        self.assertTrue(steps[0]["data"]["ok"])
+        audited = [row["data"].get("tool")
+                   for row in self.events("operator.action")]
+        self.assertIn("unit.list", audited)
+
+    async def test_legacy_provider_unknown_tool_is_reported_not_executed(self):
+        provider = LegacyProvider([
+            '{"tool":"project_explode","args":{}}',
+            "没有这个工具，我先停下。",
+        ])
+        self.app.chat.provider = provider
+        answer = await self.app.chat._llm_reply("炸一下")
+
+        self.assertIn("没有这个工具", answer)
+        steps = self.events("chat.step")
+        self.assertEqual(len(steps), 1)
+        self.assertFalse(steps[0]["data"]["ok"])
+        payload = provider.calls[1][-1]["content"]
+        self.assertIn("UNKNOWN_TOOL", payload)
+
     async def test_no_operator_tools_still_answers(self):
         provider = NativeProvider(["我在，但这次没有可用的操作工具。"])
         self.app.chat.provider = provider

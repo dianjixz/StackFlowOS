@@ -416,6 +416,7 @@ memory.updated / demo.seeded
 | `approval.decide` | high | request_id | 放行/拒绝审批 |
 | `data.read` | low | project_id | 读项目数据/事件 |
 | `data.write` | medium | project_id | 写项目记忆 |
+| `capability.call` | low | name, project_id, task_id | 调用 hub 能力目录工具（元能力，目标能力仍由 hub 审批） |
 
 风险升级规则（`risk_of`）：
 * 目标路径不在 `<state>/projects/<project>/workspace` 内 → 至少 high；
@@ -424,6 +425,10 @@ memory.updated / demo.seeded
 * URL 非 http/https → high；私网地址（loopback/RFC1918/link-local/元数据/保留/未指定，
   含 IPv4-mapped IPv6）→ high。`net.fetch` 默认拒绝私网（`security.allow_private_network`，
   默认 `false`），显式开启才允许且风险仍为 high；重定向逐跳复查（最多 5 跳）。
+* `capability.call` 是 worker → hub 能力目录桥的低风险元能力：它自身的审批可被
+  `security.auto_allow_low` 自动放行，但 hub 的 `capabilities.call_capability`
+  在真正执行外部能力前仍必须对**目标能力**调用 `ensure_approved`（fail-closed）；
+  内置工具不能经该桥绕过 worker 侧 `ToolExecutor` 的路径/审批检查。
 
 ### 6.2 策略（PolicyEngine）
 
@@ -574,7 +579,12 @@ class Project:
   输出 0–100 整数；没有任务时为 0。
 * 任务状态机：`todo → doing → review → done`；`doing/review → blocked`；
   `blocked → todo`；`review → todo`（打回）。非法迁移报 `ValidationError`。
-* `claim` 是原子操作：只有 `todo` 且无 assignee 才能被认领，否则 `CONFLICT`。
+* `claim` 是原子操作：`todo` 任务一律可认领（残留的旧 assignee 视为作废并被接管，
+  事件带 `previous_assignee`）；`doing` 仍不可抢占，属他人时 `CONFLICT`。
+* 任务回到 `todo`（reviewer 打回、lead `task.update {"status":"todo"}`、离线/被杀/
+  超时/启动回收）时自动释放认领：`assignee`、`started_at`、`finished_at`、`error`
+  清空，除非同一 patch 显式给出 `assignee`/`error`。`blocked` 保留失败者记录供审计；
+  重派时由 lead 先置回 `todo`（或 runner 对 `blocked` 任务先回退再认领）。
 * 系统工作区：`<state>/projects/<p-id>/workspace`，由系统创建。
 * 项目入住（onboarding）：创建项目时写入固定骨架 `brief.md`、`tasks/`、`artifacts/`、
   `logs/`、`tmp/`，并写入种子任务“入职自检”、记忆初值（goal/workspace/layout/
@@ -665,6 +675,11 @@ class Brain(Protocol):
 * `LLMBrain`：OpenAI 兼容 `/chat/completions`，工具调用用 JSON 协议：
   `{"tool":"fs.write","args":{...}}` / `{"finish":{"summary":"..."}}`。
   用 stdlib `urllib`，不引入第三方依赖。
+  工具名内部一律带点号（`fs.read`、`shell.exec`）；provider 侧必须是 wire-safe
+  的 `fs_read` / `shell_exec`（OpenAI/Anthropic/Gemini 拒绝点号），由
+  `provider_tool_name` / `internal_tool_name` 双向转换。原生 `tool_calls` 与
+  文本 JSON 回退两条解析路径都回译成内部名，执行入口 `get_tool` 也接受
+  两种写法；真正未知的工具仍报错并列出可用工具。
 * 助手对话：provider=mock 时用规则意图（查状态/建项目/派工/审批提示）；
   provider=openai 时不限一轮，而是原生 tool_calls 的多步循环（§6.4），
   工具走 operator 目录：不进审批队列，但每次调用都写 `operator.action`。

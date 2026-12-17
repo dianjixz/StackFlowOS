@@ -260,6 +260,19 @@ class ToolExecutorTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(BadRequest):
             get_tool("fs.nope")
 
+    async def test_execution_entry_accepts_wire_safe_tool_names(self) -> None:
+        # The executor is the last translation boundary: a caller echoing the
+        # provider schema spelling (fs_list / shell_exec) must still reach the
+        # internal tool and be audited under its dotted name.
+        self.assertEqual(get_tool("shell_exec").name, "shell.exec")
+        self.assertEqual(get_tool("project_health").name, "project.health")
+        result = await self.executor.run("fs_list", {"path": "."})
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(self.sys.events[-1]["data"]["tool"], "fs.list")
+
+        with self.assertRaises(ToolError):
+            await self.executor.run("fs_nope", {})
+
     async def test_task_and_project_wrappers(self) -> None:
         await self.executor.run("task.update",
                                 {"task_id": "t-1", "patch": {"status": "doing"}})

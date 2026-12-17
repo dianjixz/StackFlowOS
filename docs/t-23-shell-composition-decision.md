@@ -1,6 +1,11 @@
 # t-23 组合命令（`|`、`&&`）卡死问题：选型与结论
 
-状态：待操作员确认（本文件为编码侧评估结论，不含未经批准的代码改动）
+状态：已按方案 B（工具契约明确禁止组合命令）实施，待评审
+
+批准来源：用户本轮修复指令要求按 `review/t-23-review.md` 的 R1–R4 补齐；Lead
+确认采用方案 B 并派发本任务（task-1）。该决定延续操作员此前“契约禁止、不放开管道”
+的方向；未批准方案 A，`operator._validate_shell_command` 未做任何修改。最终合并仍由
+操作员复核。
 
 ## 1. 事实证据（均在 workspace 内实测得到）
 
@@ -37,7 +42,7 @@
   禁止 `>`/`<`/`>>`/反引号/`$(`、管道段数上限。
 - 成本：policy + operator + 预览 + 测试（policy_matchers / approval_preview / autonomy_guardian）联动改动。
 
-### 方案 B（推荐）：在工具契约里明确禁止组合命令，并给出替代路径
+### 方案 B（已采用并实施）：在工具契约里明确禁止组合命令，并给出替代路径
 
 - 与现状实现完全一致（operator 已 fail-closed），**零安全回归**，只改文档与提示词。
 - 需要落地的三处措辞：
@@ -51,11 +56,28 @@
 
 ## 4. 结论
 
-- 推荐 **方案 B**：卡死的根因是审批规则尾锚（已修）而非缺少管道能力；放开管道收益低、安全面大。
-- 若操作员坚持方案 A，需先批准对 `operator._validate_shell_command` 的改动作业单，
-  本文件第 3 节已列出必须同时满足的 6 条约束。
+- 采用 **方案 B**：卡死的根因是审批规则尾锚（已修）而非缺少管道能力；放开管道收益低、安全面大。
+- 方案 A 未获批准；若将来要做，仍需先批准对 `operator._validate_shell_command` 的改动作业单，
+  并满足第 3 节列出的 6 条约束。
 
-## 5. 未覆盖 / 遗留
+## 5. 实施与验证（R1–R4）
 
-- 未做任何代码改动；本文件仅为评估产物。
-- `t-22`（`test_front_i18n` pi 未使用键）仍是基线唯一红项，未处理。
+- **R1（提示词）**：`agents/roles.py` 的 coder/tester 系统提示已补“一次一条简单命令、
+  禁止 `| && ; > <` 反引号 `$()`、多步分多次调用”与三条等价替换示例
+  （`grep|head` → `fs.read` 分页；`cat a && cat b` → 两次 `fs.read`；
+  `ls | wc -l` → `fs.list`），并提示工具名带点号；lead 提示补了带点号工具名与
+  “blocked 可重试任务先置 `todo`（释放认领）再重派”。
+- **R2（文档与过期补丁）**：本文件状态与批准来源已更新；过期的
+  `docs/t-23-patch-ready.patch` 已删除（其措辞与实际代码不一致，当前以
+  `agents/tools.py` / `agents/roles.py` 为准）。
+- **R3（验证证据）**：见 `docs/team/repair-agent-runtime.md` §证据；包含
+  `python3 -m py_compile` 通过输出与 `TOOLS["shell.exec"].description` 原文。
+- **R4（防回归测试）**：`tests/test_t23_prompt_contract.py` 断言 `shell.exec` 描述
+  含禁止措辞，且 coder/tester/lead 提示与 `task.update` 描述不被删改。
+
+## 6. 未覆盖 / 遗留
+
+- 方案 A 未实施；未来如需受限管道须另立作业单。
+- 组合命令的审批/升级仍由 `operator._validate_shell_command` 与 `policy.py` 硬拦截，
+  本次未改安全边界。
+- `t-22`（`test_front_i18n` pi 未使用键）由 pi-sessions 任务处理，不在本文件范围。

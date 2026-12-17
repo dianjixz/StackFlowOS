@@ -639,12 +639,34 @@ class LLMBrain:
             "status": "failed"})
 
     @staticmethod
+    def _resolve_tool_name(name: Any, tools: Any) -> tuple[str | None, str]:
+        """Map a provider/JSON tool name back to its internal dotted spelling.
+
+        Providers reject dotted names, so the native schemas advertise
+        ``shell_exec`` / ``project_health`` / ``fs_read``; the catalogue and
+        the executor use ``shell.exec`` / ``project.health`` / ``fs.read``.
+        Native tool calls were already translated, but models that fall back
+        to the JSON action protocol echo the wire-safe spelling they saw in
+        the schemas.  Both parsers go through this helper so the two paths
+        cannot drift again.
+        """
+        raw = name if isinstance(name, str) else str(name)
+        known = tools if tools is not None else ()
+        resolved = internal_tool_name(raw, known)
+        if isinstance(resolved, str) and resolved in known:
+            return resolved, ""
+        available = sorted(known) if known else []
+        hint = ("；工具名必须带点号（如 'fs.read'、'shell.exec'），"
+                "不要用下划线写法" if available else "")
+        return None, f"未知工具 {raw!r}（可用：{available}{hint}）"
+
+    @staticmethod
     def _parse_tool_call(call: ToolCall, tools: Any) -> tuple[Any, str]:
         from ..agents.brain import Action
 
-        name = internal_tool_name(call.name, tools)
-        if not isinstance(name, str) or name not in tools:
-            return None, f"未知工具 {call.name!r}（可用：{sorted(tools)}）"
+        name, error = LLMBrain._resolve_tool_name(call.name, tools)
+        if name is None:
+            return None, error
         if not isinstance(call.arguments, dict):
             return None, "arguments 必须是对象"
         return Action(tool=name, args=dict(call.arguments)), ""
@@ -656,9 +678,9 @@ class LLMBrain:
         if payload is None:
             return None, "没有找到 JSON 对象"
         if "tool" in payload:
-            tool = payload.get("tool")
-            if not isinstance(tool, str) or tool not in tools:
-                return None, f"未知工具 {tool!r}（可用：{sorted(tools)}）"
+            tool, error = LLMBrain._resolve_tool_name(payload.get("tool"), tools)
+            if tool is None:
+                return None, error
             args = payload.get("args", {})
             if args is None:
                 args = {}

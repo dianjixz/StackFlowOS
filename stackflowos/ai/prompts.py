@@ -34,6 +34,8 @@ _ACTION_PROTOCOL = (
     "输出协议：你的回复必须是一个 JSON 对象，不要 Markdown 代码块，不要多余文字。\n"
     "调用工具：{\"tool\": \"fs.write\", \"args\": {\"path\": \"notes/x.md\", "
     "\"content\": \"...\"}, \"say\": \"（可选）一句话说明你在做什么\"}\n"
+    "工具名必须带点号（如 fs.read、shell.exec、project.health），"
+    "不要用下划线写法（fs_read / shell_exec）。\n"
     "结束任务：{\"finish\": {\"summary\": \"一句话结果\", \"status\": \"done\"}}\n"
     "status 只能是 done、failed、blocked 之一。\n"
     "每次工具调用后，系统会把工具结果（ok/data/error）作为下一条消息发给你；"

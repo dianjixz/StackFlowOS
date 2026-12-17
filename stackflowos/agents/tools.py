@@ -33,6 +33,7 @@ from urllib.request import (
     build_opener,
 )
 
+from ..ai.providers import internal_tool_name
 from ..errors import BadRequest, Denied, SfoError
 from ..util.logging import get_logger
 from ..util.net import (
@@ -208,7 +209,7 @@ TOOLS: dict[str, ToolSpec] = {spec.name: spec for spec in (
           {"path": "string"}, "high"),
     _spec("shell.exec", "shell.exec",
           "在 workspace 内执行 shell 命令。一次只允许一条简单命令，"
-          "禁止管道/与号/分号/重定向/反引号/美元括号 等组合与重定向操作符"
+          "禁止 | && ; > < 以及反引号、$() 等组合/重定向/命令替换操作符"
           "（会直接被拒绝，返回 BAD_REQUEST）；需要多步请分多次调用："
           "grep 结果过长改用 fs.read 的 offset/max_bytes 分页，"
           "统计行数改用 fs.list，连续 cat 用多次 fs.read",
@@ -217,11 +218,13 @@ TOOLS: dict[str, ToolSpec] = {spec.name: spec for spec in (
     _spec("net.fetch", "net.fetch", "抓取 http/https 网页",
           {"url": "string", "max_bytes": "integer"}, "medium"),
     _spec("capability.call", "capability.call",
-          "调用 hub 上注册的能力工具（MCP/插件/外部 provider），最终审批由 hub 侧执行",
-          {"name": "string", "args": "object"}, "medium"),
+          "调用 hub 上注册的能力工具（MCP/插件/外部 provider）。这是低风险元能力，"
+          "最终审批仍由 hub 侧按目标能力强制执行",
+          {"name": "string", "args": "object"}, "low"),
     _spec("task.update", "task.manage",
           "更新任务（task_id 默认自己的任务；patch 可含 status=todo|doing|review|done|blocked、"
-          "title、description、error）",
+          "title、description、error）；status=todo 会释放认领（assignee 清空），"
+          "除非显式指定 assignee",
           {"task_id": "string", "patch": "object"}),
     _spec("task.artifact", "task.manage",
           "为任务登记产物（artifact 如 {\"type\":\"file\",\"path\":\"src/a.py\",\"title\":\"...\"}）",
@@ -271,8 +274,15 @@ TOOLS: dict[str, ToolSpec] = {spec.name: spec for spec in (
 
 
 def get_tool(name: str) -> ToolSpec:
-    """Return a tool spec or raise :class:`BadRequest` for unknown names."""
-    spec = TOOLS.get(str(name))
+    """Return a tool spec or raise :class:`BadRequest` for unknown names.
+
+    Both spellings are accepted at this execution boundary: the internal
+    dotted name (``shell.exec``) and the wire-safe provider name
+    (``shell_exec``) that native schemas advertise.  Models and callers can
+    therefore never fail merely because they echoed the provider spelling.
+    """
+    raw = str(name)
+    spec = TOOLS.get(internal_tool_name(raw, TOOLS))
     if spec is None:
         raise BadRequest(f"unknown tool: {name!r}",
                          detail={"tools": sorted(TOOLS)})

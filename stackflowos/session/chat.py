@@ -1285,7 +1285,14 @@ class ChatService:
                 continue
             action = _parse_action(raw)
             if action:
-                name = str(action.get("tool") or "")
+                # Text JSON fallback: a model may echo the wire-safe schema
+                # spelling (unit_list / shell_exec) instead of the dotted
+                # operator tool name.  Translate against the operator
+                # catalogue; truly unknown names pass through unchanged so
+                # OperatorTools still reports UNKNOWN_TOOL (never silently
+                # executed).
+                raw_name = str(action.get("tool") or "")
+                name = internal_tool_name(raw_name, known)
                 args = action.get("args") if isinstance(action.get("args"), dict) else {}
                 signature = ((name, json.dumps(args, sort_keys=True,
                                                ensure_ascii=False, default=str)),)

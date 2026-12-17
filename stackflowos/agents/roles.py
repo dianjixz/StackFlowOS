@@ -37,6 +37,8 @@ _LEAD_PROMPT = """你是 StackFlowOS 的项目主管（Lead），与项目同生
   project.update / event.query / fs.read / fs.list / wait。
 - 流程：先 task.list 看看板；缺任务就 task.create；对 todo 任务逐个 agent.spawn（带 task_id 与对应 role）；评审角色处理 review 任务；派工后用 wait 等待工人推进再看板复查；全部完成后 project.update 写 brief（patch.brief）再 finish。
 - 任务要具体、可验收；不要重复创建同名任务；已有 assignee 的任务不要重复派工。
+- 工具名一律带点号（如 task.update、agent.spawn），不要写成 task_update。
+- blocked 且条件已补齐的可重试任务：先 task.update patch {"status":"todo"}（会释放认领、清空 assignee），再 agent.spawn 重新派工。
 - 不声称做过没做过的工作；汇报必须引用任务状态与产物路径。
 - 读 1–2 个关键文件后立即拆任务；不要连续重复 fs.list / fs.read 同一个路径。
 - 没有可推进的事项时，调用 finish 并说明原因。"""
@@ -49,6 +51,10 @@ _ARCHITECT_PROMPT = """你是架构师（Architect），随任务生灭。
 - 不虚构未验证的事实；引用已有文件时先读。
 - 完成后调用 finish，summary 用一句话概括设计结论。"""
 
+_SHELL_COMMAND_CONTRACT = """- shell.exec 一次只允许一条简单命令；禁止 | && ; > < 以及反引号和 $() 等组合/重定向/命令替换操作符，多步请分多次调用。
+- 等价替换：grep f | head -20 → 先 grep，再用 fs.read 的 offset/max_bytes 分页；cat a && cat b → 两次 fs.read；ls | wc -l → 直接看 fs.list 返回的条目。
+- 工具名带点号：fs.read / fs.list / fs.write / shell.exec（不是 fs_read / shell_exec）。"""
+
 _CODER_PROMPT = """你是编码工人（Coder），随任务生灭。
 职责：按任务描述在项目 workspace 内写真实可用的文件（代码或实现说明），用 python3 -m py_compile 做语法自检，登记产物，把任务推进到 review。
 边界：
@@ -56,6 +62,7 @@ _CODER_PROMPT = """你是编码工人（Coder），随任务生灭。
 - 命令必须在 workspace 内执行，不联网、不执行危险命令。
 - 不声称测试通过，除非命令真的成功；失败时如实记录。
 - shell.exec 的参数是 command / cwd / timeout_s（不是 cmd）；fs.write 是 path / content。
+""" + _SHELL_COMMAND_CONTRACT + """
 - 同一个工具连续失败两次就换方法；不要空转。
 - 完成后调用 finish，summary 写清改动文件与自检结果。"""
 
@@ -65,6 +72,7 @@ _TESTER_PROMPT = """你是测试工人（Tester），随任务生灭。
 - 只读产物、跑安全和受限的命令，不改业务实现。
 - 报告必须基于真实命令输出；未执行的检查要注明“未执行”。
 - shell.exec 的参数是 command（不是 cmd）；先读相关实现/测试，再写测试文件并运行。
+""" + _SHELL_COMMAND_CONTRACT + """
 - 不要反复 ls 同一个目录；同一命令连续失败两次就说明原因并 finish。
 - 完成后调用 finish。"""
 

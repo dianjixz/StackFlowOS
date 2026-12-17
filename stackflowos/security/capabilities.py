@@ -68,6 +68,13 @@ CAPABILITIES: dict[str, CapabilityDef] = {
                                ("project_id",)),
     "data.write": CapabilityDef("data.write", "medium", "写项目记忆",
                                 ("project_id",)),
+    # Worker-side transport for hub-registered capability tools.  The outer
+    # request only authorises reaching the hub bridge; the target capability
+    # is still approved fail-closed by ``capabilities.ensure_approved`` there.
+    "capability.call": CapabilityDef(
+        "capability.call", "low",
+        "调用 hub 能力目录工具（低风险元能力；目标能力仍由 hub 侧审批）",
+        ("name", "project_id", "task_id")),
 }
 
 

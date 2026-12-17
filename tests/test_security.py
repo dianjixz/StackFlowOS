@@ -29,7 +29,7 @@ EXPECTED_CAPABILITIES = {
     "project.archive",
     "project.delete", "task.manage", "agent.spawn", "agent.kill",
     "unit.control", "sys.config", "approval.decide", "data.read",
-    "data.write",
+    "data.write", "capability.call",
 }
 
 
@@ -80,6 +80,42 @@ class CapabilityTests(SecurityTestBase):
         self.assertIs(get_capability("fs.write"), CAPABILITIES["fs.write"])
         with self.assertRaises(BadRequest):
             get_capability("fs.chmod")
+
+    def test_capability_call_is_a_low_risk_meta_capability(self):
+        """Outer worker approval for ``capability.call`` must not be unknown.
+
+        Regression for ``BAD_REQUEST: unknown capability: 'capability.call'``:
+        the hub bridge is only the transport; the target capability is still
+        approved fail-closed inside ``capabilities.call_capability``.
+        """
+        definition = get_capability("capability.call")
+        self.assertEqual(definition.risk, "low")
+        self.assertEqual(
+            risk_of("capability.call",
+                    {"project_id": "p-1", "name": "mcp.weather",
+                     "task_id": "t-1"},
+                    projects_root=self.projects_root,
+                    workspace=self.workspace),
+            "low")
+
+    def test_policy_accepts_and_auto_allows_capability_call(self):
+        rule = self.policy.add_rule(
+            effect="allow", capability="capability.call",
+            principal="agent-*", scope={}, risk_max="low")
+        self.assertEqual(rule.capability, "capability.call")
+        decision = self.policy.evaluate(
+            "agent-reviewer-5", "capability.call",
+            {"project_id": "p-1", "name": "mcp.weather"})
+        self.assertEqual(decision.outcome, "allow")
+
+    def test_broker_accepts_capability_call_without_unknown_capability(self):
+        request = self.broker.request(
+            "agent-reviewer-5", "capability.call",
+            {"project_id": "p-1", "name": "mcp.weather", "task_id": "t-1"},
+            reason="调用能力工具", project_id="p-1", task_id="t-1")
+        self.assertEqual(request.status, "approved")
+        self.assertEqual(request.mode, "auto")
+        self.assertEqual(request.risk, "low")
 
     def test_is_within_and_normalize_path(self):
         inside = self.workspace / "src" / "a.py"

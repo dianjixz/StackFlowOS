@@ -181,6 +181,43 @@ class AgentChatTests(unittest.IsolatedAsyncioTestCase):
                         "tool.result"):
             self.assertIn(expected, types)
 
+    async def test_text_json_wire_safe_tool_name_is_translated(self) -> None:
+        # A model that saw native schemas (fs_read) but answered in the JSON
+        # fallback used to be rejected as outside the role's tool set.
+        provider = ScriptedProvider([
+            '{"tool": "fs_read", "args": {"path": "notes/a.txt"}}',
+            "我读到了 notes/a.txt，内容是 alpha-only-marker。",
+        ])
+        self.use(provider)
+        await self.app.agent_chat.send_user(self.agent.id, "读一下 notes/a.txt")
+        history = await self.wait_messages(2)
+
+        tools = history[1]["meta"]["tools"]
+        self.assertEqual(len(tools), 1)
+        self.assertEqual(tools[0]["tool"], "fs.read")
+        self.assertEqual(tools[0]["state"], "ok")
+        second = provider.calls[1][0]
+        self.assertIn("工具结果（fs.read）", second[-1]["content"])
+        self.assertIn("alpha-only-marker", second[-1]["content"])
+
+    async def test_text_json_unknown_tool_is_rejected_with_dotted_hint(self) -> None:
+        provider = ScriptedProvider([
+            '{"tool": "fs_nope", "args": {}}',
+            '{"tool": "fs_nope", "args": {}}',
+            '{"tool": "fs_nope", "args": {}}',
+        ])
+        self.use(provider)
+        await self.app.agent_chat.send_user(self.agent.id, "用不存在的工具")
+        history = await self.wait_messages(2)
+
+        self.assertIn("没能选到合适的工具", history[-1]["text"])
+        self.assertFalse((history[1].get("meta") or {}).get("tools"))
+        feedback = provider.calls[1][0][-1]
+        self.assertEqual(feedback["role"], "user")
+        self.assertIn("未知工具", feedback["content"])
+        self.assertIn("带点号", feedback["content"])
+        self.assertIn("fs.read", feedback["content"])
+
     async def test_tool_scope_denies_other_projects_task(self) -> None:
         other = await self.app.create_project(
             "另一个项目", "不应该被访问", spawn_lead=False)

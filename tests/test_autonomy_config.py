@@ -85,6 +85,13 @@ class AutonomyConfigTests(unittest.TestCase):
         with self.assertRaises(ConfigError):
             self._apply({"approve_capabilities": ["fs.write", "llm.hack"]})
 
+    def test_capability_call_is_a_valid_autonomy_capability(self) -> None:
+        # The meta capability shares the closed CAPABILITIES table: autonomy
+        # validation must accept it (target capability approval still applies).
+        cfg = self._apply({"approve_capabilities": ["capability.call"]})
+        self.assertEqual(cfg.autonomy.approve_capabilities,
+                         ["capability.call"])
+
     def test_shell_requires_explicit_opt_in(self) -> None:
         with self.assertRaises(ConfigError):
             self._apply({"approve_capabilities": ["shell.exec"]})
