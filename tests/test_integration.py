@@ -16,6 +16,7 @@ import time
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 from stackflowos.app import App
 from stackflowos.cli import seed_demo
@@ -272,6 +273,152 @@ class IntegrationTestCase(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.3)
         self.assertIsNotNone(replacement, "failure domain did not restart the worker")
         self.assertIn(replacement.status, ("spawning", "idle", "working", "done", "dead", "failed"))
+
+    async def test_boot_reconciles_stale_roster_and_frees_doing_task(self):
+        """Rows left 'working' by a crashed hub cannot pin slots or tasks."""
+        state = Path(self.tmp) / "state"
+        state.mkdir(parents=True, exist_ok=True)
+        workspace = Path(self.tmp) / "projects" / "p-1" / "workspace"
+        workspace.mkdir(parents=True, exist_ok=True)
+        (state / "projects.json").write_text(json.dumps({
+            "projects": [{
+                "id": "p-1", "name": "Stale", "goal": "", "status": "active",
+                "created_by": "operator", "created_at": 1, "updated_at": 1,
+                "tags": [], "color": "#7c5cff", "milestones": [],
+                "brief": "", "workspace": str(workspace),
+                "workspace_mode": "managed", "external": False,
+                "degraded": False, "archived_at": None,
+                "tasks": [{
+                    "id": "t-1", "project_id": "p-1", "title": "work",
+                    "description": "", "status": "doing", "priority": 0,
+                    "role": "coder", "assignee": "agent-coder-1",
+                    "created_by": "operator", "deps": [], "artifacts": [],
+                    "checks": [], "notes": [], "created_at": 1,
+                    "updated_at": 1, "started_at": 1, "finished_at": None,
+                    "error": None, "milestone_id": None,
+                }],
+            }],
+            "version": 1,
+        }), encoding="utf-8")
+        (state / "agents.json").write_text(json.dumps({
+            "agents": [
+                {"id": "agent-coder-1", "role": "coder", "project_id": "p-1",
+                 "task_id": "t-1", "unit_id": "coder.1", "status": "working",
+                 "model": "mock", "display_name": "Coder · 工人 1",
+                 "created_at": 1, "last_seen": 2, "stats": {},
+                 "summary": "", "error": None, "error_code": None},
+                {"id": "agent-coder-2", "role": "coder", "project_id": "p-1",
+                 "task_id": "t-2", "unit_id": "coder.2", "status": "done",
+                 "model": "mock", "display_name": "Coder · 工人 2",
+                 "created_at": 1, "last_seen": 2, "stats": {},
+                 "summary": "ok", "error": None, "error_code": None},
+            ],
+            "counters": {"coder": 2},
+        }), encoding="utf-8")
+
+        self.app = await _boot_app(self.tmp, transport="ipc")
+
+        stale = self.app.supervisor.get("agent-coder-1")
+        self.assertEqual(stale.status, "dead")
+        self.assertEqual(stale.error_code, "STALE_ROSTER")
+        self.assertIn("stale roster", stale.error or "")
+        historical = self.app.supervisor.get("agent-coder-2")
+        self.assertEqual(historical.status, "done")
+        self.assertEqual(historical.unit_id, "coder.2")
+
+        task = self.app.projects.task_get("t-1")
+        self.assertEqual(task.status, "todo")
+        self.assertIsNone(task.assignee)
+        self.assertEqual(
+            task.error,
+            "retry: previous hub process ended before the agent finished")
+        records = self.app.eventlog.since(0, limit=500)
+        terminated = [record for record in records
+                      if record.type == "agent.terminated"
+                      and record.data.get("agent_id") == "agent-coder-1"]
+        self.assertTrue(terminated)
+        self.assertEqual(terminated[0].data.get("reason"), "stale_roster")
+
+    async def test_post_agents_respawns_lead_after_dead_history(self):
+        """POST /api/agents re-pulls lead without reviving the dead old row."""
+        state = Path(self.tmp) / "state"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "agents.json").write_text(json.dumps({
+            "agents": [{
+                "id": "agent-lead-1", "role": "lead", "project_id": "p-9",
+                "task_id": None, "unit_id": "lead.1", "status": "dead",
+                "model": "mock", "display_name": "Lead · 工人 1",
+                "created_at": 1, "last_seen": 2, "stats": {},
+                "summary": "old lead crashed", "error": "old lead crashed",
+                "error_code": None,
+            }],
+            "counters": {"lead": 1},
+        }), encoding="utf-8")
+        self.app = await _boot_app(self.tmp, transport="ipc")
+        self.app.supervisor.control = None
+        card = await self.app.create_project("重拉主管", "验证 lead 重拉",
+                                             spawn_lead=False)
+        project_id = card["id"]
+        self.app.projects.update(project_id, {"degraded": True})
+        self.server = WebServer(self.app, host="127.0.0.1", port=0)
+        await self.server.start()
+
+        class FakeProc:
+            pid = 8_000_001
+            returncode = 0
+
+            def poll(self):
+                return 0
+
+        def post_agents():
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.server.port}/api/agents",
+                method="POST",
+                data=json.dumps({"role": "lead",
+                                 "project_id": project_id}).encode())
+            req.add_header("Content-Type", "application/json")
+            req.add_header("X-SFO-Request", "1")
+            req.add_header("Authorization",
+                           f"Bearer {self.server.launch_token}")
+            with urllib.request.urlopen(req, timeout=15) as response:
+                return response.status, json.loads(response.read().decode())
+
+        with patch.object(self.app.supervisor, "_popen",
+                          return_value=FakeProc()), \
+                patch.object(self.app.supervisor, "_wait_online",
+                             new=AsyncMock(return_value=True)):
+            status, body = await asyncio.to_thread(post_agents)
+
+        self.assertEqual(status, 201)
+        self.assertTrue(body["ok"])
+        spawned = body["data"]
+        self.assertNotEqual(spawned["id"], "agent-lead-1")
+        self.assertEqual(spawned["role"], "lead")
+        self.assertEqual(spawned["project_id"], project_id)
+        self.assertEqual(spawned["unit_id"], "lead.2")
+        self.assertEqual(spawned["status"], "idle")
+
+        historical = self.app.supervisor.get("agent-lead-1")
+        self.assertEqual(historical.status, "dead")
+        self.assertEqual(historical.unit_id, "lead.1")
+        self.assertEqual(historical.project_id, "p-9")
+
+        token = self.app.rpc_auth.issue_unit(
+            spawned["unit_id"], project_id, "lead", spawned["id"])
+        principal = self.app.rpc_auth.verify({
+            "kind": "unit", "id": spawned["unit_id"], "token": token})
+        registered = await self.app.handle_rpc_action(
+            "agent.register",
+            {"role": "lead", "project_id": project_id,
+             "unit_id": spawned["unit_id"]},
+            src=spawned["unit_id"], external=True, principal=principal)
+        self.assertEqual(registered["id"], spawned["id"])
+        self.assertFalse(self.app.projects.get(project_id).degraded)
+        updates = [record for record in self.app.eventlog.since(0, limit=1000)
+                   if record.type == "project.updated"
+                   and record.project_id == project_id]
+        self.assertTrue(updates)
+        self.assertIs(updates[-1].data.get("degraded"), False)
 
     async def test_web_api_and_sse(self):
         self.app = await _boot_app(self.tmp, transport="ipc")

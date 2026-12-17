@@ -20,7 +20,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .agents import AgentSupervisor, TASK_ROLES, ToolExecutor
+from .agents import (AgentSupervisor, TASK_ROLES, TERMINAL_AGENT_STATUSES,
+                     ToolExecutor)
 from .ai import make_provider
 from .config import Config, redact_secrets
 from .errors import (BadRequest, Conflict, Denied, NotFound, SfoError,
@@ -280,6 +281,10 @@ class App:
         )
         self.supervisor.load()
         self.supervisor.prune_finished()
+        # No worker from the previous hub process survived the lock handover:
+        # rows still claiming spawning/idle/working/waiting are stale and must
+        # not occupy capacity, look like active leads, or strand their tasks.
+        self._reconcile_stale_agents()
         self.failure = FailureManager(
             self.ctx, self.registry, self.leases, self.eventlog,
             policies={
@@ -1101,6 +1106,12 @@ class App:
         if agent is not None:
             try:
                 await self.supervisor.kill(agent.id, reason="failure_domain")
+                self._release_task_for_agent(
+                    agent,
+                    doing_reason=("retry: previous agent was reclaimed by the "
+                                  "failure domain"),
+                    review_reason=("retry: reviewer was reclaimed by the "
+                                   "failure domain"))
             except Exception:
                 self.log.debug("failure-domain kill failed", exc_info=True)
 
@@ -1300,7 +1311,16 @@ class App:
         if unit is not None:
             self.transport.remove_unit(work_id)
             self.leases.release_holder(work_id, reason="unit_released")
-            self._mark_agent_dead(work_id, reason="unit_released")
+            dead = self._mark_agent_dead(work_id, reason="unit_released")
+            if dead is not None:
+                # The process exited without a terminal agent.finish (killed,
+                # cancelled, paused, or the finish RPC was lost): hand its task
+                # back to todo so a replacement worker can claim it.  Normal
+                # done/blocked/failed finishes are terminal and skipped here.
+                self._release_task_for_agent(
+                    dead,
+                    doing_reason="retry: previous agent stopped before finishing",
+                    review_reason="retry: reviewer stopped before finishing")
             self._delay_release(work_id)
         return {"released": unit is not None}
 
@@ -1346,14 +1366,101 @@ class App:
                 return agent
         return None
 
-    def _mark_agent_dead(self, work_id: str, *, reason: str) -> None:
+    def _mark_agent_dead(self, work_id: str, *, reason: str) -> Any:
+        """Mark the roster row behind ``work_id`` dead; return it (or None)."""
         agent = self._agent_for_unit(work_id)
-        if agent is None or agent.status in ("done", "blocked", "failed", "dead"):
-            return
+        if agent is None or agent.status in TERMINAL_AGENT_STATUSES:
+            return None
         try:
             self.supervisor.update(agent.id, {"status": "dead", "error": reason})
+            return agent
         except Exception:
             self.log.debug("could not mark agent dead", exc_info=True)
+            return None
+
+    def _release_task_for_agent(self, agent: Any, *, doing_reason: str,
+                                review_reason: str) -> bool:
+        """Return an agent's unfinished task (``doing``/``review``) to ``todo``.
+
+        Used when a worker is killed, cancelled, lost, or found stale at boot:
+        otherwise the task stays ``doing``/``review`` with a dead owner and no
+        replacement worker can ever claim it.  The store clears ``assignee`` and
+        timestamps on the transition to ``todo``; ``error`` keeps the retry
+        reason for the next worker/lead.  A task owned by someone else is never
+        touched.
+        """
+        task_id = getattr(agent, "task_id", None)
+        if not task_id:
+            return False
+        try:
+            task = self.projects.task_get(str(task_id))
+        except SfoError:
+            return False
+        try:
+            project = self.projects.get(task.project_id)
+        except SfoError:
+            return False
+        if project.status in ("archived", "done"):
+            # Never mutate tasks of a closed project during cleanup.
+            return False
+        if task.status not in ("doing", "review"):
+            return False
+        assignee = task.assignee
+        if assignee and str(assignee) != str(getattr(agent, "id", "")):
+            return False
+        reason = doing_reason if task.status == "doing" else review_reason
+        try:
+            self.projects.task_update(task.id, {"status": "todo",
+                                               "error": reason})
+            return True
+        except SfoError:
+            self.log.warning("could not release task %s held by %s",
+                             task.id, getattr(agent, "id", "?"), exc_info=True)
+            return False
+
+    def _reconcile_stale_agents(self) -> list[Any]:
+        """Reclaim roster rows left behind by the previous hub process.
+
+        A fresh hub owns the lock, so no old worker is alive; rows still
+        claiming spawning/idle/working/waiting are marked dead, their tasks are
+        handed back to todo, and a stale lead marks its project degraded (the
+        next lead registration clears it).  Historical terminal rows and queued
+        spawns are left untouched.
+        """
+        supervisor = getattr(self, "supervisor", None)
+        reconcile = getattr(supervisor, "reconcile_stale", None)
+        if supervisor is None or not callable(reconcile):
+            return []
+        try:
+            stale = reconcile()
+        except Exception:
+            self.log.exception("stale roster reconciliation failed")
+            return []
+        for agent in stale:
+            self._release_task_for_agent(
+                agent,
+                doing_reason=("retry: previous hub process ended before the "
+                              "agent finished"),
+                review_reason=("retry: previous hub process ended before the "
+                               "review finished"))
+            if agent.role == "lead" and agent.project_id:
+                try:
+                    project = self.projects.get(agent.project_id)
+                    if project.degraded or project.status in ("archived",
+                                                              "done"):
+                        continue
+                    self.projects.update(agent.project_id, {"degraded": True})
+                    self.eventlog.append("project.degraded", {
+                        "project_id": agent.project_id,
+                        "reason": "stale lead roster entry reconciled at boot",
+                    }, source="sys", project_id=agent.project_id)
+                except Exception:
+                    self.log.debug("could not mark project %s degraded",
+                                   agent.project_id, exc_info=True)
+        if stale:
+            self.log.info("reconciled %d stale agent row(s) from previous hub",
+                          len(stale))
+        return stale
 
     # ------------------------------------------------------------------
     # leases
@@ -1603,10 +1710,15 @@ class App:
         role = str(data.get("role") or "")
         unit_id = str(data.get("unit_id") or src)
         # The supervisor pre-creates the agent when it spawns the process;
-        # the worker's registration binds that record to its live unit.
+        # the worker's registration binds that record to its live unit.  Only a
+        # non-terminal row may be bound: a recycled unit id must not revive a
+        # dead historical agent (that would inherit its stale status/identity).
+        agent = None
         for existing in self.supervisor.list():
-            if existing.unit_id == unit_id and existing.role == role:
-                patch = {"status": "idle"}
+            if (existing.unit_id == unit_id and existing.role == role
+                    and existing.status not in TERMINAL_AGENT_STATUSES):
+                patch = {"status": "idle", "error": None,
+                         "error_code": None, "summary": ""}
                 if data.get("project_id"):
                     patch["project_id"] = data["project_id"]
                 if data.get("task_id"):
@@ -1619,22 +1731,28 @@ class App:
                 # plain workers are scope-limited to that task. Attach flows
                 # only learn both here.
                 self.rpc_auth.bind_agent(unit_id, agent.id, agent.task_id)
-                return agent.to_dict()
-        agent = self.supervisor.register(
-            role=role,
-            project_id=data.get("project_id"),
-            unit_id=unit_id,
-            task_id=data.get("task_id"),
-            model=str(data.get("model") or ""),
-        )
-        self.rpc_auth.bind_agent(unit_id, agent.id, agent.task_id)
+                break
+        if agent is None:
+            agent = self.supervisor.register(
+                role=role,
+                project_id=data.get("project_id"),
+                unit_id=unit_id,
+                task_id=data.get("task_id"),
+                model=str(data.get("model") or ""),
+            )
+            self.rpc_auth.bind_agent(unit_id, agent.id, agent.task_id)
         if role == "lead" and agent.project_id:
+            # A lead just came back (fresh spawn or attach): clear the degraded
+            # flag set when the previous lead went offline.  This runs on both
+            # paths; the old code only reached it when no roster row matched,
+            # so an operator re-spawn never cleared degraded.
             try:
                 project = self.projects.get(agent.project_id)
                 if project.degraded:
                     self.projects.update(agent.project_id, {"degraded": False})
             except Exception:
-                pass
+                self.log.debug("could not clear degraded for %s",
+                               agent.project_id, exc_info=True)
         return agent.to_dict()
 
     async def _agent_update(self, data, src):
@@ -1672,6 +1790,11 @@ class App:
                                         reason=str(data.get("reason") or "killed"))
         if agent is not None:
             self._cancel_agent_approvals(agent, "agent killed")
+            if ok:
+                self._release_task_for_agent(
+                    agent,
+                    doing_reason="retry: agent killed",
+                    review_reason="retry: reviewer killed")
         return {"ok": ok}
 
     async def _agent_list(self, data, src):
@@ -1742,20 +1865,10 @@ class App:
                 self.log.debug("could not mark project degraded", exc_info=True)
         # Free the task so a restarted or replacement worker can pick it up.
         if agent.task_id:
-            try:
-                task = self.projects.task_get(agent.task_id)
-                if task.status in ("doing",):
-                    self.projects.task_update(task.id, {
-                        "status": "todo", "assignee": None,
-                        "error": "retry: previous agent went offline",
-                    })
-                elif task.status == "review":
-                    self.projects.task_update(task.id, {
-                        "status": "todo", "assignee": None,
-                        "error": "retry: reviewer went offline",
-                    })
-            except Exception:
-                self.log.debug("could not reset task for dead agent", exc_info=True)
+            self._release_task_for_agent(
+                agent,
+                doing_reason="retry: previous agent went offline",
+                review_reason="retry: reviewer went offline")
 
     async def _event_append(self, data, src, principal: Principal | None = None):
         # External units may not choose their provenance: the hub stamps

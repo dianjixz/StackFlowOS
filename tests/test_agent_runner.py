@@ -52,13 +52,34 @@ class FakeSysAPI:
                 raise NotFound(f"task not found: {payload.get('task_id')}")
             return dict(self.task)
         if action == "task.claim":
+            from stackflowos.errors import Conflict
+            if self.task.get("status") != "todo":
+                if (self.task.get("status") == "doing"
+                        and self.task.get("assignee")):
+                    raise Conflict(f"task {self.task['id']} already claimed by "
+                                   f"{self.task['assignee']}")
+                raise Conflict(f"task {self.task['id']} is not claimable "
+                               f"(status={self.task.get('status')})")
             self.task["status"] = "doing"
             self.task["assignee"] = payload.get("agent_id")
+            self.task["started_at"] = 1
+            self.task["finished_at"] = None
+            self.task["error"] = None
             return dict(self.task)
         if action == "task.list":
             return {"tasks": [dict(self.task)] if self.task else []}
         if action == "task.update":
-            self.task.update(payload.get("patch") or {})
+            patch = dict(payload.get("patch") or {})
+            self.task.update(patch)
+            # Mirror ProjectStore: entering/resetting todo releases the claim
+            # unless the patch explicitly provides assignee/error.
+            if patch.get("status") == "todo":
+                if "assignee" not in patch:
+                    self.task["assignee"] = None
+                self.task["started_at"] = None
+                self.task["finished_at"] = None
+                if "error" not in patch:
+                    self.task["error"] = None
             return dict(self.task)
         if action == "task.artifact":
             self.task.setdefault("artifacts", []).append(payload.get("artifact"))
@@ -283,6 +304,91 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.steps, 0)
         self.assertEqual(self.agent.status, "dead")
         self.assertIn("agent.terminated", self.sys.event_types())
+
+    async def test_killed_after_claim_releases_task_for_redispatch(self) -> None:
+        """A killed run must not leave its claimed task stuck in doing."""
+        holder: dict[str, Any] = {}
+
+        class KillOnFirstStep:
+            async def next_action(self, view: AgentView) -> Action:
+                holder["runner"].kill()
+                return Action(tool="fs.list", args={"path": "."})
+
+        runner = self._runner(KillOnFirstStep())
+        holder["runner"] = runner
+        result = await runner.run()
+
+        self.assertEqual(result.status, "killed")
+        self.assertEqual(len(self.sys.actions("task.claim")), 1)
+        self.assertEqual(self.sys.task["status"], "todo")
+        self.assertIsNone(self.sys.task["assignee"])
+        self.assertIsNone(self.sys.task["started_at"])
+        self.assertIsNone(self.sys.task["error"])
+        self.assertEqual(self.agent.status, "dead")
+
+    async def test_blocked_task_is_returned_to_todo_before_claim(self) -> None:
+        """Re-dispatching a blocked task takes it over instead of failing."""
+        self.sys.task.update({
+            "status": "blocked",
+            "assignee": "agent-coder-2",
+            "started_at": 1,
+            "error": "previous attempt failed",
+        })
+
+        class Finish:
+            async def next_action(self, view: AgentView) -> Action:
+                return Action(finish={"summary": "done", "status": "done"})
+
+        result = await self._runner(Finish()).run()
+        self.assertEqual(result.status, "done", result.summary)
+        actions = [action for action, _data in self.sys.calls
+                   if action in ("task.update", "task.claim")]
+        self.assertEqual(actions[:2], ["task.update", "task.claim"])
+        reset = self.sys.actions("task.update")[0]
+        self.assertEqual(reset["patch"],
+                         {"status": "todo", "error": None})
+        self.assertEqual(self.sys.actions("task.claim")[0]["agent_id"],
+                         "agent-coder-1")
+        self.assertEqual(self.sys.task["assignee"], "agent-coder-1")
+        self.assertEqual(self.sys.task["status"], "review")
+        self.assertIsNone(self.sys.task["error"])
+
+    async def test_doing_task_owned_by_another_agent_aborts_claim_conflict(
+            self) -> None:
+        """A worker never steals or silently duplicates a doing task."""
+        self.sys.task.update({
+            "status": "doing",
+            "assignee": "agent-coder-9",
+            "started_at": 1,
+        })
+
+        class Finish:
+            async def next_action(self, view: AgentView) -> Action:
+                return Action(finish={"summary": "done", "status": "done"})
+
+        result = await self._runner(Finish()).run()
+        self.assertEqual(result.status, "blocked")
+        self.assertIn("冲突", result.summary)
+        self.assertIn("agent-coder-9", result.summary)
+        self.assertEqual(self.sys.actions("task.claim"), [])
+        self.assertEqual(self.sys.task["status"], "doing")
+        self.assertEqual(self.sys.task["assignee"], "agent-coder-9")
+        self.assertEqual(self.agent.error_code, "CLAIM_CONFLICT")
+
+    async def test_doing_task_without_assignee_is_adopted(self) -> None:
+        self.sys.task.update({"status": "doing", "assignee": None,
+                              "started_at": 1})
+
+        class Finish:
+            async def next_action(self, view: AgentView) -> Action:
+                return Action(finish={"summary": "done", "status": "done"})
+
+        result = await self._runner(Finish()).run()
+        self.assertEqual(result.status, "done", result.summary)
+        self.assertEqual(self.sys.actions("task.claim"), [])
+        adopt = self.sys.actions("task.update")[0]
+        self.assertEqual(adopt["patch"], {"assignee": "agent-coder-1"})
+        self.assertEqual(self.sys.task["assignee"], "agent-coder-1")
 
     async def test_programmer_error_in_tool_does_not_crash_runner(self) -> None:
         runner = self._runner(BusyBrain("fs.nope"), max_steps=4)

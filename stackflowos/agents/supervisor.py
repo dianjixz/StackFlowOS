@@ -272,6 +272,29 @@ class AgentSupervisor:
     # ------------------------------------------------------------------
     # spawn
     # ------------------------------------------------------------------
+    def _fresh_work_id(self, kind: str) -> str:
+        """Return a unit id that no historical roster row still references.
+
+        ``AddressAllocator`` starts its counter at zero in every hub process,
+        while the roster is persisted across restarts.  Handing out an old
+        ``lead.1``/``coder.2`` again would make :meth:`register` dedupe onto a
+        dead historical agent (returning its stale status/identity) instead of
+        starting a fresh worker.  Skip every unit id the roster already knows.
+        """
+        taken = {agent.unit_id for agent in self._agents.values()
+                 if agent.unit_id}
+        # Also skip addresses/processes this hub already tracks (including a
+        # unit whose roster row was pruned).
+        taken.update(str(work_id) for work_id in self._addresses)
+        taken.update(str(work_id) for work_id in self._procs)
+        for _ in range(len(taken) + 64):
+            work_id = str(self.allocator.new_work_id(kind))
+            if work_id not in taken:
+                return work_id
+        raise Conflict(
+            f"no fresh unit id available for role {kind!r}",
+            detail={"taken": sorted(taken)})
+
     async def spawn(self, role: str, project_id: str | None = None, *,
                     task_id: str | None = None, reason: str = "",
                     priority: int | None = None) -> Agent:
@@ -291,7 +314,7 @@ class AgentSupervisor:
         if self._running_count() >= self.max_workers:
             return self._enqueue(role, project_id, task_id, reason,
                                  priority=chosen)
-        work_id = str(self.allocator.new_work_id(role))
+        work_id = self._fresh_work_id(role)
         agent = self.register(role=role, project_id=project_id,
                               unit_id=work_id, task_id=task_id)
         agent.stats["priority"] = chosen
@@ -485,7 +508,7 @@ class AgentSupervisor:
                                    work_id: str | None = None,
                                    priority: int = 50) -> Agent:
         """Allocate a unit, launch its worker and report it online."""
-        work_id = str(work_id or self.allocator.new_work_id(role))
+        work_id = str(work_id or self._fresh_work_id(role))
         agent.unit_id = work_id
         agent.stats["priority"] = int(priority)
         try:
@@ -677,7 +700,7 @@ class AgentSupervisor:
         await self._terminate(old_work_id)
         self._close_log(old_work_id)
 
-        new_work_id = str(self.allocator.new_work_id(agent.role))
+        new_work_id = self._fresh_work_id(agent.role)
         # Bind the roster entry to the new unit *before* launching so the
         # worker's agent.register dedupes onto this agent instead of creating
         # a second one for the same replacement process.
@@ -992,6 +1015,52 @@ class AgentSupervisor:
     # ------------------------------------------------------------------
     # roster (sync)
     # ------------------------------------------------------------------
+    def reconcile_stale(self) -> list[Agent]:
+        """Mark persisted non-terminal roster rows that have no live worker.
+
+        Called once by the hub after :meth:`load`: the hub lock guarantees a
+        fresh process owns the state dir, so any row still claiming
+        ``spawning``/``idle``/``working``/``waiting`` lost its worker with the
+        previous process.  Leaving such rows would pin ``max_workers`` slots,
+        make autonomy treat a dead lead as active, and strand their tasks.
+        ``queued`` rows are kept for :meth:`resume_queue`.
+        """
+        stale: list[Agent] = []
+        registry_get = getattr(self.registry, "get", None)
+        for agent in list(self._agents.values()):
+            if agent.status in TERMINAL_AGENT_STATUSES:
+                continue
+            if agent.status == QUEUED_AGENT_STATUS:
+                continue
+            if agent.unit_id and callable(registry_get):
+                try:
+                    unit = registry_get(agent.unit_id)
+                except Exception:
+                    unit = None
+                if _unit_field(unit, "status") in ("online", "suspect"):
+                    continue  # unit is still present in this hub: not stale
+            agent.status = "dead"
+            agent.error = ("stale roster entry: no worker survived the "
+                           "previous hub process")
+            agent.error_code = "STALE_ROSTER"
+            agent.summary = agent.error
+            agent.touch()
+            stale.append(agent)
+        if stale:
+            self.save()
+            for agent in stale:
+                self._emit("agent.terminated", {
+                    "agent_id": agent.id,
+                    "role": agent.role,
+                    "project_id": agent.project_id,
+                    "task_id": agent.task_id,
+                    "unit_id": agent.unit_id,
+                    "reason": "stale_roster",
+                    "error": agent.error,
+                    "error_code": agent.error_code,
+                })
+        return stale
+
     def register(self, *, role: str, project_id: str | None, unit_id: str,
                  task_id: str | None = None, model: str = "",
                  status: str = "spawning") -> Agent:
@@ -1004,6 +1073,12 @@ class AgentSupervisor:
             raise BadRequest("unit_id is required to register an agent")
         for existing in self._agents.values():
             if unit_id and existing.unit_id == unit_id:
+                if existing.status in TERMINAL_AGENT_STATUSES:
+                    # A recycled unit id must never revive a dead historical
+                    # row (wrong status/identity/error); detach the old row so
+                    # the new worker gets its own roster entry below.
+                    existing.unit_id = None
+                    continue
                 existing.role = role
                 existing.project_id = project_id
                 existing.task_id = task_id or existing.task_id

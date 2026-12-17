@@ -227,6 +227,66 @@ class StoreCowTestCase(unittest.TestCase):
         self.assertEqual(self.make_store().task_get(old.id).status,
                          TaskStatus.DOING)
 
+    def test_task_update_invalid_patch_keeps_a_claimed_task_intact(self) -> None:
+        """A rejected patch must not half-clear a claim before validation."""
+        self.store.create("Demo")
+        task = self.store.add_task("p-1", "claimed work")
+        claimed = self.store.task_claim(task.id, "agent.coder.1")
+        started_at = claimed.started_at
+        before_disk = self.state_path.read_bytes()
+        before_events = self._event_types()
+
+        with self.assertRaises(ValidationError):
+            self.store.task_update(task.id, {
+                "title": "new title",
+                "status": "bogus",
+            })
+
+        current = self.store.task_get(task.id)
+        self.assertEqual(current.title, "claimed work")
+        self.assertEqual(current.status, TaskStatus.DOING)
+        self.assertEqual(current.assignee, "agent.coder.1")
+        self.assertEqual(current.started_at, started_at)
+        self.assertEqual(self.state_path.read_bytes(), before_disk)
+        self.assertEqual(self._event_types(), before_events)
+
+    def test_todo_reset_releases_claim_atomically(self) -> None:
+        """A save failure during a todo reset rolls the claim back too."""
+        self.store.create("Demo")
+        task = self.store.add_task("p-1", "claimed work")
+        self.store.task_claim(task.id, "agent.coder.1")
+        self.store.task_update(task.id, {"status": TaskStatus.BLOCKED,
+                                         "error": "boom"})
+        before_disk = self.state_path.read_bytes()
+
+        real_save = self.store.save
+
+        def failing_save() -> None:
+            raise OSError("disk full")
+
+        self.store.save = failing_save  # type: ignore[method-assign]
+        try:
+            with self.assertRaises(OSError):
+                self.store.task_update(task.id, {"status": TaskStatus.TODO})
+        finally:
+            self.store.save = real_save  # type: ignore[method-assign]
+
+        current = self.store.task_get(task.id)
+        self.assertEqual(current.status, TaskStatus.BLOCKED)
+        self.assertEqual(current.assignee, "agent.coder.1")
+        self.assertEqual(current.error, "boom")
+        self.assertEqual(self.state_path.read_bytes(), before_disk)
+
+        # The retry succeeds and the released claim is what reaches disk.
+        released = self.store.task_update(task.id, {"status": TaskStatus.TODO})
+        self.assertIsNone(released.assignee)
+        self.assertIsNone(released.error)
+        disk = self._disk_task(task.id)
+        self.assertEqual(disk["status"], TaskStatus.TODO)
+        self.assertIsNone(disk["assignee"])
+        self.assertIsNone(disk["error"])
+        self.assertEqual(self.make_store().task_get(task.id).assignee, None)
+
     # -- persistence failure rollback -------------------------------------
     def test_save_failure_rolls_back_project_and_task(self) -> None:
         self.store.create("Old")

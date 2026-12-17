@@ -275,10 +275,22 @@ Agent 进入空 workspace 时最缺的不是功能，是信号。项目创建/�
 | `shell.exec` | high | cwd + command（危险模式始终 high） |
 | `net.fetch` | medium | url |
 | `agent.spawn` | medium | project + role |
+| `capability.call` | low | name（元能力；目标能力仍由 hub 侧强制审批） |
 | `unit.control` / `sys.config` | high | work_id / section |
 
 判定顺序：**deny 优先 → 允许规则（risk_max 且范围匹配）→ 默认策略**
 （low 可自动放行，medium/high 默认询问）。
+
+**权限在哪看**（只读展示，与策略引擎同口径，不改变判定）：
+
+- Agent 对话页侧栏「权限」卡：该角色工具里哪些默认自动放行、哪些仍需人工审批、
+  只读项目下哪些工具会被直接拒绝，项目可写/只读，以及本 Agent 的待审批数与跳转；
+- 「派工」弹窗选中角色后显示动作摘要（读/写/删/执行/联网/派工等），并随所选项目的
+  读写模式更新提示——只读项目的写与 shell 会直接拒绝，不会进入审批；
+- 项目详情「Agent 权限」区块：工作区访问模式、安全默认值、生效的放行/拒绝规则摘要、
+  仍需人工审批的能力；`attached-ro` 明确说明写/shell 在执行器就被拒；
+- `GET /api/permissions?project_id=&agent_id=` 返回同一份只读视图（登录可读，viewer
+  可读；不含密钥与审批完整预览；规则只标注相关性，实时判定仍由 `PolicyEngine` 执行）。
 
 审批口就是手机 App 的权限弹窗：
 
@@ -299,6 +311,20 @@ Agent 终态分两种，UI 和事件流分开显示：
 
 两者都带非空 `error` 和机器可读 `error_code`（如 `WORKSPACE_MISSING`、
 `MAX_STEPS`、`AGENT_CRASH`）。派工现在强制要求项目 scope 与可用 workspace。
+
+**任务认领与重派**：`claim` 只接受 `todo` 任务（`doing` 进行中不可抢占；`blocked`
+保留失败者的 `assignee` 与 `error` 供审计）。任务回到 `todo`（reviewer 打回、lead
+执行 `task.update {"status":"todo"}`、离线/被杀/超时回收）时自动释放认领：`assignee`、
+`started_at`、`finished_at`、`error` 清空，除非同一个 patch 显式给出 `assignee` 或
+`error`。因此 `blocked` 任务重派时由 lead 先置回 `todo` 再派工；直接派新 worker 时
+runner 也会先 `blocked → todo` 再认领。历史遗留的 `todo + 旧 assignee` 脏数据由新
+worker 认领时直接接管，不再连锁 `CLAIM_CONFLICT`。`done` 是终态，返工请新建任务。
+
+**主管重拉**：原 lead 已退出/失联时（历史 roster 记录保持 `failed`/`dead`），operator
+可直接 `POST /api/agents {"role":"lead","project_id":"<id>"}` 拉起新 lead：新 worker
+获得新的 agent 记录与 unit id，不会复用历史记录；注册成功后清除项目 `degraded`。
+hub 启动时会把上一个进程遗留的非终态 roster（`spawning/idle/working/waiting`）标为
+`dead`（`STALE_ROSTER`），并把其 `doing/review` 任务放回 `todo` 释放认领。
 
 执行模型是**能力委托**：worker 在本地执行，sys 授权并审计。这对应内核给进程发 fd；
 已知限制是 worker 本身可信（见"边界"）。

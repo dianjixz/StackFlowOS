@@ -21,7 +21,7 @@ from unittest.mock import AsyncMock, patch
 
 from stackflowos.app import App
 from stackflowos.config import Config, default_root
-from stackflowos.errors import BadRequest, Denied, NotFound
+from stackflowos.errors import BadRequest, Conflict, Denied, NotFound
 from stackflowos.l2 import UnitInfo
 
 REPO = default_root()
@@ -162,6 +162,154 @@ class RpcScopeTests(unittest.IsolatedAsyncioTestCase):
         await self._assert_denied(worker, "task.claim", {"task_id": self.ta2.id})
         claimed = await self._call(worker, "task.claim", {"task_id": self.ta.id})
         self.assertEqual(claimed["assignee"], self.agent_a1.id)
+
+    # -- claim lifecycle / re-dispatch -----------------------------------
+    async def test_reviewer_reject_to_todo_lets_new_worker_claim(self):
+        worker = self._worker()
+        await self._call(worker, "task.claim", {"task_id": self.ta.id})
+        await self._call(worker, "task.update", {
+            "task_id": self.ta.id, "patch": {"status": "review"}})
+
+        rejected = await self._call(self._lead(), "task.update", {
+            "task_id": self.ta.id,
+            "patch": {"status": "todo", "error": "评审打回：缺测试"},
+        })
+        self.assertEqual(rejected["status"], "todo")
+        self.assertIsNone(rejected["assignee"])
+        self.assertIsNone(rejected["started_at"])
+        self.assertEqual(rejected["error"], "评审打回：缺测试")
+
+        fresh = self.app.supervisor.register(
+            role="coder", project_id=self.pa.id, unit_id="unit-a3",
+            task_id=self.ta.id)
+        auth = self._unit_auth("unit-a3", self.pa.id, "coder",
+                               fresh.id, self.ta.id)
+        reclaimed = await self._call(auth, "task.claim",
+                                     {"task_id": self.ta.id})
+        self.assertEqual(reclaimed["status"], "doing")
+        self.assertEqual(reclaimed["assignee"], fresh.id)
+        self.assertIsNotNone(reclaimed["started_at"])
+        self.assertIsNone(reclaimed["error"])
+
+    async def test_dirty_todo_with_stale_assignee_is_claimed_by_new_worker(self):
+        # Reproduce p-3 t-23: status=todo but assignee still points at the
+        # previous coder; an RPC claim from a new worker must take it over.
+        self.app.projects.task_update(self.ta2.id,
+                                      {"assignee": "agent-coder-11"})
+        stale = self.app.projects.task_get(self.ta2.id)
+        self.assertEqual((stale.status, stale.assignee),
+                         ("todo", "agent-coder-11"))
+
+        auth = self._unit_auth("unit-a2", self.pa.id, "coder",
+                               self.agent_a2.id, self.ta2.id)
+        claimed = await self._call(auth, "task.claim",
+                                   {"task_id": self.ta2.id})
+        self.assertEqual(claimed["status"], "doing")
+        self.assertEqual(claimed["assignee"], self.agent_a2.id)
+
+    async def test_blocked_task_redispatch_chain(self):
+        """blocked -> todo -> new worker claim works over the RPC surface."""
+        worker = self._worker()
+        await self._call(worker, "task.claim", {"task_id": self.ta.id})
+        blocked = await self._call(worker, "task.update", {
+            "task_id": self.ta.id,
+            "patch": {"status": "blocked", "error": "shell unavailable"}})
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertEqual(blocked["assignee"], self.agent_a1.id)
+        with self.assertRaises(Conflict):
+            await self._call(worker, "task.claim", {"task_id": self.ta.id})
+
+        reset = await self._call(self._lead(), "task.update", {
+            "task_id": self.ta.id, "patch": {"status": "todo"}})
+        self.assertEqual(reset["status"], "todo")
+        self.assertIsNone(reset["assignee"])
+        self.assertIsNone(reset["error"])
+        self.assertIsNone(reset["started_at"])
+
+        fresh = self.app.supervisor.register(
+            role="coder", project_id=self.pa.id, unit_id="unit-a4",
+            task_id=self.ta.id)
+        auth = self._unit_auth("unit-a4", self.pa.id, "coder",
+                               fresh.id, self.ta.id)
+        reclaimed = await self._call(auth, "task.claim",
+                                     {"task_id": self.ta.id})
+        self.assertEqual(reclaimed["status"], "doing")
+        self.assertEqual(reclaimed["assignee"], fresh.id)
+
+    async def test_killing_a_worker_releases_its_doing_task(self):
+        """Operator kill must hand the claimed task back for re-dispatch."""
+        worker = self._worker()
+        await self._call(worker, "task.claim", {"task_id": self.ta.id})
+        self.assertEqual(
+            self.app.projects.task_get(self.ta.id).assignee,
+            self.agent_a1.id)
+
+        killed = await self._call(
+            self._operator_auth(), "agent.kill",
+            {"agent_id": self.agent_a1.id})
+        self.assertEqual(killed, {"ok": True})
+
+        task = self.app.projects.task_get(self.ta.id)
+        self.assertEqual(task.status, "todo")
+        self.assertIsNone(task.assignee)
+        self.assertIn("retry: agent killed", task.error or "")
+
+    async def test_operator_can_respawn_lead_after_dead_historical_record(
+            self):
+        """Re-pull lead for an existing project despite a dead old lead row.
+
+        The old hub process left ``agent-lead-2`` (unit ``lead.1``) dead in the
+        roster, while a fresh allocator starts counting from zero again.  The
+        new spawn must get its own agent row and unit id, the old row must stay
+        historical, and a real worker registration must clear ``degraded``.
+        """
+        old = self.app.supervisor.register(
+            role="lead", project_id=self.pa.id, unit_id="lead.1",
+            model="mock")
+        self.app.supervisor.finish(old.id, "old lead crashed", status="failed",
+                                   error="old lead crashed")
+        self.app.projects.update(self.pa.id, {"degraded": True})
+        self.assertTrue(self.app.projects.get(self.pa.id).degraded)
+
+        class FakeProc:
+            pid = 8_000_000
+            returncode = 0
+
+            def poll(self):
+                return 0
+
+        with patch.object(self.app.supervisor, "_popen",
+                          return_value=FakeProc()), \
+                patch.object(self.app.supervisor, "_wait_online",
+                             new=AsyncMock(return_value=True)):
+            spawned = await self.app.handle_rpc_action(
+                "agent.spawn",
+                {"role": "lead", "project_id": self.pa.id})
+
+        self.assertNotEqual(spawned["id"], old.id)
+        self.assertEqual(spawned["role"], "lead")
+        self.assertEqual(spawned["project_id"], self.pa.id)
+        self.assertEqual(spawned["unit_id"], "lead.2")
+        self.assertEqual(spawned["status"], "idle")
+        historical = self.app.supervisor.get(old.id)
+        self.assertEqual(historical.status, "failed")
+        self.assertEqual(historical.unit_id, "lead.1")
+        self.assertEqual(historical.project_id, self.pa.id)
+
+        # Worker registers on its freshly minted unit: degraded is cleared and
+        # the project.updated event records it.
+        auth = self._unit_auth(spawned["unit_id"], self.pa.id, "lead",
+                               spawned["id"])
+        registered = await self._call(auth, "agent.register", {
+            "role": "lead", "project_id": self.pa.id,
+            "unit_id": spawned["unit_id"]})
+        self.assertEqual(registered["id"], spawned["id"])
+        self.assertFalse(self.app.projects.get(self.pa.id).degraded)
+        updates = [record for record in self.app.eventlog.since(0, limit=1000)
+                   if record.type == "project.updated"
+                   and record.project_id == self.pa.id]
+        self.assertTrue(updates)
+        self.assertIs(updates[-1].data.get("degraded"), False)
 
     async def test_task_list_is_forced_to_own_project(self):
         worker = self._worker()

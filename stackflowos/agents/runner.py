@@ -525,11 +525,21 @@ class AgentRunner:
         return None
 
     async def _claim(self) -> RunResult | None:
-        """Claim the assigned task if it is still ``todo``.
+        """Claim the assigned task, or verify ownership when it is running.
 
-        A conflict means another agent owns it; we abort instead of taking
-        over (the task board is authoritative).  Missing/claimed tasks are
-        preconditions, not execution errors, so they report ``blocked``.
+        * ``todo`` is claimed atomically.  The store releases a stale
+          ``assignee`` left on a ``todo`` task, so a rejected/re-dispatched
+          task no longer traps every later worker in ``CLAIM_CONFLICT``.
+        * ``blocked`` keeps its failed assignee for the record; a replacement
+          worker releases it back to ``todo`` first and then claims it.
+        * ``doing`` belongs to its assignee: the same agent may resume, an
+          empty assignee is adopted by this worker, and another agent's task
+          aborts with ``CLAIM_CONFLICT`` instead of running beside it.
+        * ``review``/``done`` are handled by the reviewer/lead flows and are
+          left alone here (no claim).
+
+        Missing/claimed tasks are preconditions, not execution errors, so
+        they report ``blocked``.
         """
         task_id = self.agent.task_id
         if not task_id:
@@ -544,7 +554,46 @@ class AgentRunner:
             return await self._abort(f"读取任务失败：{exc.code}: {exc.message}",
                                      "failed",
                                      reason_code="TASK_READ_FAILED")
-        if _task_status(task) != "todo":
+        status = _task_status(task)
+        assignee = str(task.get("assignee") or "")
+        if status == "doing":
+            if assignee and assignee != self.agent.id:
+                return await self._abort(
+                    f"认领任务 {task_id} 冲突，已被其他 Agent 持有："
+                    f"task {task_id} already claimed by {assignee}",
+                    "blocked", reason_code="CLAIM_CONFLICT")
+            if not assignee:
+                # The status was set without an owner (older hub / manual
+                # update): bind it to this worker so the board says who runs it.
+                try:
+                    await call_ok(self.sys, "task.update", {
+                        "task_id": task_id,
+                        "patch": {"assignee": self.agent.id},
+                    })
+                except SfoError as exc:
+                    return await self._abort(
+                        f"认领任务 {task_id} 失败：{exc.code}: {exc.message}",
+                        "blocked", reason_code="CLAIM_FAILED")
+            return None
+        if status == "blocked":
+            # Re-dispatch path: blocked deliberately keeps the failed assignee
+            # until a replacement takes over, so release the claim back to
+            # todo before claiming it for this worker.
+            try:
+                await call_ok(self.sys, "task.update", {
+                    "task_id": task_id,
+                    "patch": {"status": "todo", "error": None},
+                })
+            except Conflict as exc:
+                return await self._abort(
+                    f"认领任务 {task_id} 冲突，已被其他 Agent 持有：{exc.message}",
+                    "blocked", reason_code="CLAIM_CONFLICT")
+            except SfoError as exc:
+                return await self._abort(
+                    f"认领任务 {task_id} 失败：{exc.code}: {exc.message}",
+                    "blocked", reason_code="CLAIM_FAILED")
+            status = "todo"
+        if status != "todo":
             return None
         try:
             await call_ok(self.sys, "task.claim",
@@ -667,6 +716,10 @@ class AgentRunner:
                 })
             elif status in ("failed", "blocked"):
                 await self._block_task(summary)
+            elif status == "killed":
+                # A killed run never reported done/blocked: hand its task back
+                # to todo so the lead/operator can re-dispatch it.
+                await self._release_task()
         if status == "paused":
             await self._update_agent("waiting", summary=summary)
             self.agent.status = "waiting"
@@ -816,6 +869,30 @@ class AgentRunner:
             "agent_id": self.agent.id,
             "error": summary,
         })
+
+    async def _release_task(self) -> None:
+        """Return a killed run's ``doing`` task to ``todo`` (release the claim)."""
+        task_id = self.agent.task_id
+        if not task_id:
+            return
+        try:
+            current = _as_dict(await call_ok(self.sys, "task.get",
+                                             {"task_id": task_id}), "task")
+        except SfoError:
+            return
+        if _task_status(current) != "doing":
+            return
+        assignee = current.get("assignee")
+        if assignee and str(assignee) != self.agent.id:
+            return
+        try:
+            await call_ok(self.sys, "task.update", {
+                "task_id": task_id,
+                "patch": {"status": "todo", "error": None},
+            })
+        except SfoError as exc:
+            self.log.warning("cannot release task %s after kill: %s",
+                             task_id, exc)
 
     async def _update_agent(self, status: str, *, summary: str | None = None,
                             error: str | None = None,

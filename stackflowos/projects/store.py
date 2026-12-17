@@ -689,35 +689,45 @@ class ProjectStore:
         return project
 
     def task_claim(self, task_id: str, agent_id: str) -> Task:
-        """Atomically claim a ``todo`` task: ``todo -> doing``.
+        """Atomically claim a claimable task: ``todo -> doing``.
 
-        Only an unassigned, not-yet-started task may be claimed; anything else
-        raises :class:`Conflict` (the caller should not silently steal work).
+        ``todo`` is always claimable.  A stale ``assignee`` left on a ``todo``
+        task (a reviewer rejection or a lead reset that predates this contract)
+        is released to the caller instead of blocking every later worker with
+        a permanent ``CLAIM_CONFLICT``.  Anything actually in progress
+        (``doing``), waiting for review or blocked is *not* claimable and
+        raises :class:`Conflict`; the caller must reset it to ``todo`` first.
         """
         if not (agent_id or "").strip():
             raise ValidationError("agent_id is required to claim a task")
         task = self.task_get(task_id)
         project = self._task_project(task)
-        if task.assignee:
-            raise Conflict(
-                f"task {task.id} already claimed by {task.assignee}",
-                detail={"task_id": task.id, "assignee": task.assignee},
-            )
         if task.status != TaskStatus.TODO:
+            if task.status == TaskStatus.DOING and task.assignee:
+                raise Conflict(
+                    f"task {task.id} already claimed by {task.assignee}",
+                    detail={"task_id": task.id, "assignee": task.assignee},
+                )
             raise Conflict(
                 f"task {task.id} is not claimable (status={task.status})",
                 detail={"task_id": task.id, "status": task.status},
             )
+        previous_assignee = task.assignee
         now = now_ms()
         task.status = TaskStatus.DOING
         task.assignee = agent_id
         task.started_at = now
+        task.finished_at = None
+        task.error = None
         task.updated_at = now
         project.updated_at = now
         self.save()
+        payload = {**task.to_dict(), "assignee": agent_id}
+        if previous_assignee and previous_assignee != agent_id:
+            payload["previous_assignee"] = previous_assignee
         self._emit(
             "task.claimed",
-            {**task.to_dict(), "assignee": agent_id},
+            payload,
             project_id=project.id,
         )
         self._emit_progress(project)
@@ -733,6 +743,12 @@ class ProjectStore:
         also emit the specific lifecycle event (``task.started`` /
         ``task.review`` / ``task.completed`` / ``task.blocked``) in addition
         to ``task.updated``.
+
+        Moving a task to ``todo`` (reviewer rejection, lead retry, explicit
+        reset) always releases the claim: ``assignee``, ``started_at``,
+        ``finished_at`` and ``error`` are cleared unless the same patch
+        explicitly provides them.  ``blocked`` keeps its ``assignee``/``error``
+        so the failed attempt stays visible until someone re-dispatches it.
         """
         if not isinstance(patch, dict):
             raise ValidationError("task patch must be a dict")
@@ -740,6 +756,8 @@ class ProjectStore:
         project = self._task_project(task)
         candidate = copy.deepcopy(task)
         old_status = candidate.status
+        explicit_assignee = "assignee" in patch
+        explicit_error = "error" in patch
         if "title" in patch:
             title = str(patch.get("title") or "").strip()
             if not title:
@@ -766,6 +784,18 @@ class ProjectStore:
             candidate.deps = self._validate_task_deps(
                 project.id, candidate.id, patch.get("deps"))
         now = now_ms()
+        reset_to_todo = (
+            candidate.status == TaskStatus.TODO and "status" in patch
+        )
+        if reset_to_todo:
+            # Entering/resetting todo releases the claim; an explicit assignee
+            # or error in the same patch still wins.
+            if not explicit_assignee:
+                candidate.assignee = None
+            candidate.started_at = None
+            candidate.finished_at = None
+            if not explicit_error:
+                candidate.error = None
         if candidate.status != old_status:
             if candidate.status == TaskStatus.DOING and not candidate.started_at:
                 candidate.started_at = now

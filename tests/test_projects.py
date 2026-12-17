@@ -258,6 +258,110 @@ class ProjectStoreTestCase(unittest.TestCase):
         with self.assertRaises(Conflict):
             self.store.task_claim(other.id, "agent.coder.2")
 
+    def test_reset_to_todo_releases_claim_and_allows_reclaim(self) -> None:
+        """Reviewer rejection / lead retry must free the task for a new worker."""
+        self.store.create("Demo")
+        task = self.store.add_task("p-1", "build")
+        self.store.task_claim(task.id, "agent.coder.1")
+        # A doing task is never preempted, not even by the same agent.
+        for agent_id in ("agent.coder.2", "agent.coder.1"):
+            with self.assertRaises(Conflict):
+                self.store.task_claim(task.id, agent_id)
+
+        self.store.task_update(task.id, {"status": TaskStatus.REVIEW})
+        rejected = self.store.task_update(task.id, {
+            "status": TaskStatus.TODO, "error": "评审打回：缺测试",
+        })
+        self.assertEqual(rejected.status, TaskStatus.TODO)
+        self.assertIsNone(rejected.assignee)
+        self.assertIsNone(rejected.started_at)
+        self.assertIsNone(rejected.finished_at)
+        self.assertEqual(rejected.error, "评审打回：缺测试")
+
+        # The next worker claims immediately; claim clears the rejection note.
+        claimed = self.store.task_claim(task.id, "agent.coder.12")
+        self.assertEqual(claimed.status, TaskStatus.DOING)
+        self.assertEqual(claimed.assignee, "agent.coder.12")
+        self.assertIsNotNone(claimed.started_at)
+        self.assertIsNone(claimed.error)
+
+    def test_blocked_keeps_assignee_until_reset_to_todo(self) -> None:
+        self.store.create("Demo")
+        task = self.store.add_task("p-1", "build")
+        self.store.task_claim(task.id, "agent.coder.1")
+        blocked = self.store.task_update(task.id, {
+            "status": TaskStatus.BLOCKED, "error": "boom",
+        })
+        # Blocked records who failed and why; it is not claimable until reset.
+        self.assertEqual(blocked.assignee, "agent.coder.1")
+        self.assertEqual(blocked.error, "boom")
+        with self.assertRaises(Conflict):
+            self.store.task_claim(task.id, "agent.coder.12")
+
+        reset = self.store.task_update(task.id, {"status": TaskStatus.TODO})
+        self.assertIsNone(reset.assignee)
+        self.assertIsNone(reset.error)
+        self.assertIsNone(reset.started_at)
+        claimed = self.store.task_claim(task.id, "agent.coder.12")
+        self.assertEqual(claimed.status, TaskStatus.DOING)
+        self.assertEqual(claimed.assignee, "agent.coder.12")
+
+    def test_dirty_todo_with_stale_assignee_is_taken_over(self) -> None:
+        """Legacy rows like t-23 (todo + old assignee) must not trap workers."""
+        self.store.create("Demo")
+        task = self.store.add_task("p-1", "rework")
+        dirty = self.store.task_update(task.id, {"assignee": "agent.coder.11"})
+        self.assertEqual((dirty.status, dirty.assignee),
+                         (TaskStatus.TODO, "agent.coder.11"))
+
+        claimed = self.store.task_claim(task.id, "agent.coder.12")
+        self.assertEqual(claimed.status, TaskStatus.DOING)
+        self.assertEqual(claimed.assignee, "agent.coder.12")
+        claimed_event = next(record for record in self.events.records
+                             if record.type == "task.claimed")
+        self.assertEqual(claimed_event.data["assignee"], "agent.coder.12")
+        self.assertEqual(claimed_event.data["previous_assignee"],
+                         "agent.coder.11")
+
+    def test_dirty_todo_assignee_loaded_from_disk_can_be_claimed(self) -> None:
+        self.store.create("Demo")
+        task = self.store.add_task("p-1", "rework")
+        self.store.task_update(task.id, {"assignee": "agent.coder.11"})
+
+        reloaded = self.make_store()
+        claimed = reloaded.task_claim(task.id, "agent.coder.12")
+        self.assertEqual(claimed.assignee, "agent.coder.12")
+
+    def test_todo_reset_honors_explicit_assignee_and_error(self) -> None:
+        self.store.create("Demo")
+        task = self.store.add_task("p-1", "build")
+        self.store.task_claim(task.id, "agent.coder.1")
+        self.store.task_update(task.id, {"status": TaskStatus.BLOCKED,
+                                         "error": "failed"})
+
+        explicit = self.store.task_update(task.id, {
+            "status": TaskStatus.TODO,
+            "assignee": "agent.coder.9",
+            "error": "keep me",
+        })
+        self.assertEqual(explicit.assignee, "agent.coder.9")
+        self.assertEqual(explicit.error, "keep me")
+        self.assertIsNone(explicit.started_at)
+
+        # A plain reset (same status, no explicit fields) releases them again.
+        plain = self.store.task_update(task.id, {"status": TaskStatus.TODO})
+        self.assertIsNone(plain.assignee)
+        self.assertIsNone(plain.error)
+
+    def test_done_is_terminal_and_cannot_be_reset_to_todo(self) -> None:
+        self.store.create("Demo")
+        task = self.store.add_task("p-1", "build")
+        for status in (TaskStatus.DOING, TaskStatus.REVIEW, TaskStatus.DONE):
+            self.store.task_update(task.id, {"status": status})
+        with self.assertRaises(ValidationError):
+            self.store.task_update(task.id, {"status": TaskStatus.TODO})
+        self.assertEqual(self.store.task_get(task.id).status, TaskStatus.DONE)
+
     def test_illegal_transitions(self) -> None:
         self.store.create("Demo")
         task = self.store.add_task("p-1", "build")

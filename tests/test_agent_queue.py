@@ -379,3 +379,133 @@ class SupervisorTimeoutReaperTests(_SupervisorHelpers,
         self.assertFalse(reaped[0].get("reassigned"))
         self.assertEqual(requeued, [])
         self.assertEqual(sup.queue_snapshot()["count"], 0)
+
+
+class _ResetAllocator:
+    """Allocator whose counter restarts at zero, like a new hub process."""
+
+    def __init__(self) -> None:
+        self.counter = 0
+        self.allocated: list[str] = []
+        self.released: list[str] = []
+
+    def new_work_id(self, kind: str) -> str:
+        self.counter += 1
+        return f"{kind}.{self.counter}"
+
+    def allocate(self, work_id: str):
+        self.allocated.append(work_id)
+        return SimpleNamespace(rpc=f"ipc://{work_id}.rpc",
+                               events=f"ipc://{work_id}.events")
+
+    def release(self, work_id: str) -> None:
+        self.released.append(work_id)
+
+
+class _LiveRegistry:
+    """Registry stub: only the listed work ids are online."""
+
+    def __init__(self, live: set[str]) -> None:
+        self.live = set(live)
+
+    def get(self, work_id: str):
+        if work_id in self.live:
+            return SimpleNamespace(work_id=work_id, status="online")
+        return None
+
+
+class SupervisorHistoricalRosterTests(_SupervisorHelpers,
+                                      unittest.IsolatedAsyncioTestCase):
+    """A new hub process must not reuse historical unit ids or trust old rows."""
+
+    def _make_with(self, *, registry=None, **cfg) -> AgentSupervisor:
+        sup = AgentSupervisor(
+            Context(), registry=registry or FakeRegistry(),
+            allocator=_ResetAllocator(), eventlog=self.eventlog,
+            config=AgentsCfg(**cfg), sys_rpc="ipc://sys.rpc",
+            state_dir=self.state, root=self.root,
+            popen_factory=lambda command, kwargs: FakeProc(next(self.pids)),
+            spawn_timeout_s=1.0)
+        self.supervisors.append(sup)
+        return sup
+
+    async def test_spawn_skips_historical_lead_unit_id(self) -> None:
+        first = self._make_with()
+        old = first.register(role="lead", project_id="p-1", unit_id="lead.1")
+        first.finish(old.id, "old lead crashed", status="failed",
+                     error="old lead crashed")
+        first.save()
+
+        # New hub process: the allocator counter starts from zero again.
+        second = self._make_with()
+        second.load()
+        self.assertEqual(second.get(old.id).status, "failed")
+
+        spawned = await second.spawn("lead", "p-3", reason="operator_requested")
+        self.assertNotEqual(spawned.id, old.id)
+        self.assertEqual(spawned.id, "agent-lead-2")
+        self.assertEqual(spawned.unit_id, "lead.2")
+        self.assertEqual(spawned.project_id, "p-3")
+        self.assertEqual(spawned.status, "idle")
+        # The historical row is preserved and never revived as the new lead.
+        historical = second.get(old.id)
+        self.assertEqual(historical.status, "failed")
+        self.assertEqual(historical.unit_id, "lead.1")
+        self.assertEqual(historical.project_id, "p-1")
+        self.assertEqual(len(second.list()), 2)
+
+    async def test_reconcile_stale_marks_orphans_and_keeps_history(self) -> None:
+        sup = self._make_with(registry=_LiveRegistry({"coder.9"}))
+        stale_spawning = sup.register(role="coder", project_id="p-1",
+                                      unit_id="coder.1")
+        stale_idle = sup.register(role="coder", project_id="p-1",
+                                  unit_id="coder.2")
+        sup.update(stale_idle.id, {"status": "idle"})
+        stale_working = sup.register(role="coder", project_id="p-1",
+                                     unit_id="coder.3")
+        sup.update(stale_working.id, {"status": "working"})
+        stale_waiting = sup.register(role="coder", project_id="p-1",
+                                     unit_id="coder.4")
+        sup.update(stale_waiting.id, {"status": "waiting"})
+        done = sup.register(role="coder", project_id="p-1", unit_id="coder.5")
+        sup.finish(done.id, "ok", status="done")
+        failed = sup.register(role="coder", project_id="p-1", unit_id="coder.6")
+        sup.finish(failed.id, "bad", status="failed")
+        blocked = sup.register(role="coder", project_id="p-1",
+                               unit_id="coder.7")
+        sup.finish(blocked.id, "wait", status="blocked")
+        live = sup.register(role="coder", project_id="p-1", unit_id="coder.9")
+        sup.update(live.id, {"status": "working"})
+        queued = sup._enqueue("tester", "p-1", "t-2", "queued", priority=50)
+
+        stale = sup.reconcile_stale()
+
+        self.assertEqual({agent.id for agent in stale}, {
+            stale_spawning.id, stale_idle.id, stale_working.id,
+            stale_waiting.id,
+        })
+        for agent in stale:
+            self.assertEqual(agent.status, "dead")
+            self.assertEqual(agent.error_code, "STALE_ROSTER")
+            self.assertIn("stale roster", agent.error or "")
+        self.assertEqual(live.status, "working")
+        self.assertEqual(queued.status, "queued")
+        self.assertEqual(done.status, "done")
+        self.assertEqual(failed.status, "failed")
+        self.assertEqual(blocked.status, "blocked")
+        events = self.eventlog.payload("agent.terminated")
+        self.assertEqual(len(events), 4)
+        self.assertTrue(all(event.get("reason") == "stale_roster"
+                            for event in events))
+
+    async def test_recycled_unit_id_does_not_revive_dead_agent(self) -> None:
+        sup = self._make_with()
+        old = sup.register(role="coder", project_id="p-1", unit_id="coder.1")
+        sup.finish(old.id, "gone", status="dead")
+        fresh = sup.register(role="coder", project_id="p-2", unit_id="coder.1")
+        self.assertNotEqual(fresh.id, old.id)
+        self.assertEqual(fresh.unit_id, "coder.1")
+        self.assertEqual(fresh.status, "spawning")
+        self.assertEqual(fresh.project_id, "p-2")
+        self.assertIsNone(sup.get(old.id).unit_id)
+        self.assertEqual(sup.get(old.id).status, "dead")
