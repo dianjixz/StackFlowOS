@@ -90,6 +90,21 @@ export function matchesSearch(row: EventRow, needle: string): boolean {
   return haystack.includes(needle);
 }
 
+/** Every `autonomy.patrol.*` event is a periodic heartbeat (started/completed). */
+export const PATROL_EVENT_PREFIX = 'autonomy.patrol.';
+
+export function isPatrolHeartbeat(type: unknown): boolean {
+  return String(type || '').startsWith(PATROL_EVENT_PREFIX);
+}
+
+/**
+ * The Events screen hides patrol heartbeats by default so substantive events
+ * stay visible; turning the switch off shows them on demand.
+ */
+export function matchesPatrolVisibility(row: EventRow, hidePatrol: boolean): boolean {
+  return !hidePatrol || !isPatrolHeartbeat(row.type);
+}
+
 export function matchesType(row: EventRow, type: EventTypeFilter): boolean {
   if (type === 'all') return true;
   return row.type.split('.')[0] === type;

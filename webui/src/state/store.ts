@@ -11,6 +11,8 @@
 
 import { useCallback, useRef, useSyncExternalStore } from 'react';
 import { api } from '../api/client';
+import { t } from '../i18n';
+import { toast } from '../ui/toast';
 
 /* ------------------------------------------------------------------ */
 /* data shapes (the server sends more fields; these are the ones the   */
@@ -42,6 +44,21 @@ export interface ChatThread {
   last_message?: string;
   busy: boolean;
   active: boolean;
+}
+
+/** `GET /api/chat?limit=200&thread_id=...` payload. */
+export interface ChatHistoryPayload {
+  messages?: ChatMessage[];
+  busy?: boolean;
+  thread_id?: string;
+  thread?: ChatThread;
+}
+
+export interface ChatHistoryResult {
+  accepted: boolean;
+  busy: boolean;
+  messages: ChatMessage[];
+  threadId: string | null;
 }
 
 export interface ToolCall {
@@ -157,6 +174,18 @@ export interface Approval {
   note?: string;
 }
 
+/** One expired approval escalation (`GET /api/approvals.timeouts` or SSE). */
+export interface ApprovalTimeout {
+  request_id: string;
+  principal: string;
+  capability: string;
+  risk: string;
+  project_id: string | null;
+  task_id: string | null;
+  expired_at: number;
+  source: string;
+}
+
 export interface Rule {
   id: string;
   effect: string;
@@ -239,6 +268,8 @@ export interface SfoState {
   agents: Agent[];
   leases: Lease[];
   approvals: Approval[];
+  /** Recent approval timeouts (newest first), from API and SSE events. */
+  approvalTimeouts: ApprovalTimeout[];
   rules: Rule[];
   events: SfoEvent[];
   chat: ChatMessage[];
@@ -274,6 +305,7 @@ const initialState: SfoState = {
   agents: [],
   leases: [],
   approvals: [],
+  approvalTimeouts: [],
   rules: [],
   events: [],
   chat: [],
@@ -288,6 +320,7 @@ const initialState: SfoState = {
 };
 
 export const MAX_EVENTS = 300;
+export const MAX_APPROVAL_TIMEOUTS = 20;
 
 let state: SfoState = initialState;
 
@@ -374,19 +407,162 @@ export function mergeChat(incoming: ChatMessage[] = [], existing: ChatMessage[] 
   return [...byId.values()].sort((a, b) => (a.ts || 0) - (b.ts || 0));
 }
 
+/**
+ * Merge a `GET /api/chat` history page into the visible transcript.
+ *
+ * Only the response for the topic that is still active is accepted: a slow
+ * reply for the previous topic must not overwrite the new one.  The page is
+ * merged by message id instead of replacing the list, so messages that
+ * arrived over SSE while the request was in flight survive; the caller gets
+ * the server's `busy` value so a reload mid-turn still shows Stop.
+ */
+export function applyChatHistory(
+  payload: ChatHistoryPayload | null | undefined,
+  requestedThreadId?: string | null,
+): ChatHistoryResult {
+  const requested = requestedThreadId ? String(requestedThreadId) : null;
+  const active = state.chatActiveThreadId;
+  const rejected: ChatHistoryResult = {
+    accepted: false,
+    busy: Boolean(payload && payload.busy),
+    messages: state.chat,
+    threadId: active,
+  };
+  if (!payload || typeof payload !== 'object') return rejected;
+  if (requested !== active) return rejected;
+  const responseThread = typeof payload.thread_id === 'string' && payload.thread_id
+    ? payload.thread_id : null;
+  if (responseThread && responseThread !== active) return rejected;
+  if (!active && responseThread) return rejected;
+  const incoming = Array.isArray(payload.messages) ? payload.messages : [];
+  const messages = mergeChat(incoming, state.chat);
+  setState({ chat: messages });
+  return {
+    accepted: true,
+    busy: Boolean(payload.busy),
+    messages,
+    threadId: active,
+  };
+}
+
+function cleanText(value: unknown): string {
+  return value === undefined || value === null ? '' : String(value).trim();
+}
+
+/** Normalise one timeout row from `GET /api/approvals.timeouts`. */
+export function normalizeApprovalTimeout(raw: unknown): ApprovalTimeout | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const row = raw as Record<string, unknown>;
+  const requestId = cleanText(row.request_id ?? row.id);
+  const principal = cleanText(row.principal);
+  const capability = cleanText(row.capability);
+  if (!requestId && !principal && !capability) return null;
+  const expiredAt = Number(row.expired_at ?? row.expires_at ?? row.ts ?? 0) || 0;
+  return {
+    request_id: requestId || `timeout-${expiredAt}-${principal}-${capability}`,
+    principal,
+    capability,
+    risk: cleanText(row.risk),
+    project_id: cleanText(row.project_id) || null,
+    task_id: cleanText(row.task_id) || null,
+    expired_at: expiredAt,
+    source: cleanText(row.source),
+  };
+}
+
+/** Build a timeout record from an `approval.timeout` SSE event. */
+export function approvalTimeoutFromEvent(event: SfoEvent): ApprovalTimeout | null {
+  const data = (event.data || {}) as Record<string, unknown>;
+  const escalation = data.escalation && typeof data.escalation === 'object'
+    ? data.escalation as Record<string, unknown> : {};
+  const eventProject = (event as SfoEvent & { project_id?: unknown }).project_id;
+  return normalizeApprovalTimeout({
+    request_id: data.request_id ?? escalation.request_id ?? event.id ?? `seq-${event.seq}`,
+    principal: data.principal ?? escalation.principal ?? '',
+    capability: data.capability ?? escalation.capability ?? '',
+    risk: data.risk ?? escalation.risk ?? '',
+    project_id: data.project_id ?? escalation.project_id ?? eventProject ?? null,
+    task_id: data.task_id ?? escalation.task_id ?? null,
+    expired_at: escalation.expired_at ?? data.expired_at ?? event.ts,
+    source: escalation.source ?? data.source ?? 'event',
+  });
+}
+
+export function approvalTimeoutKey(entry: ApprovalTimeout): string {
+  return entry.request_id || `${entry.expired_at}:${entry.principal}:${entry.capability}`;
+}
+
+/** Request ids the operator closed; API refreshes must not reopen them. */
+const dismissedTimeoutKeys = new Set<string>();
+
+/** Keep the most recent timeouts, newest first, deduplicated by request id. */
+export function mergeApprovalTimeouts(
+  incoming: ApprovalTimeout[] = [],
+  existing: ApprovalTimeout[] = [],
+): ApprovalTimeout[] {
+  const byKey = new Map<string, ApprovalTimeout>();
+  for (const entry of existing) {
+    if (entry) byKey.set(approvalTimeoutKey(entry), entry);
+  }
+  for (const entry of incoming) {
+    if (!entry) continue;
+    const key = approvalTimeoutKey(entry);
+    const previous = byKey.get(key);
+    byKey.set(key, previous ? { ...previous, ...entry } : entry);
+  }
+  return [...byKey.values()]
+    .sort((a, b) => (Number(b.expired_at) || 0) - (Number(a.expired_at) || 0))
+    .slice(0, MAX_APPROVAL_TIMEOUTS);
+}
+
+/** Merge `GET /api/approvals` timeout rows into the recent-timeout state. */
+export function applyApprovalTimeouts(raw: unknown[]): void {
+  if (!Array.isArray(raw)) return;
+  const entries: ApprovalTimeout[] = [];
+  for (const item of raw) {
+    const entry = normalizeApprovalTimeout(item);
+    if (!entry || dismissedTimeoutKeys.has(approvalTimeoutKey(entry))) continue;
+    entries.push(entry);
+  }
+  if (!entries.length) return;
+  setState({ approvalTimeouts: mergeApprovalTimeouts(entries, state.approvalTimeouts) });
+}
+
+/** Close the timeout notice (all entries, or only the given keys). */
+export function dismissApprovalTimeouts(keys?: string[]): void {
+  if (!keys || !keys.length) {
+    for (const entry of state.approvalTimeouts) {
+      dismissedTimeoutKeys.add(approvalTimeoutKey(entry));
+    }
+    if (state.approvalTimeouts.length) setState({ approvalTimeouts: [] });
+    return;
+  }
+  const drop = new Set(keys);
+  for (const key of drop) dismissedTimeoutKeys.add(key);
+  const next = state.approvalTimeouts.filter((entry) => !drop.has(approvalTimeoutKey(entry)));
+  if (next.length !== state.approvalTimeouts.length) setState({ approvalTimeouts: next });
+}
+
 /** Replace local state with a fresh `/api/state` snapshot. */
 export function applySnapshot(data: Record<string, any>): void {
   if (!data || typeof data !== 'object') return;
+  const firstLoad = !state.loaded;
   const nextThreads: ChatThread[] = Array.isArray(data.chat_threads)
     ? data.chat_threads as ChatThread[]
     : state.chatThreads;
   const rawActive = typeof data.chat_active_thread_id === 'string'
     && data.chat_active_thread_id ? data.chat_active_thread_id : null;
-  const nextActive = rawActive || state.chatActiveThreadId;
-  // Switching topics must REPLACE the transcript: merging the new topic's
-  // messages over the old one would show two conversations at once.
-  const switched = Boolean(state.loaded && state.chatActiveThreadId
-    && nextActive && nextActive !== state.chatActiveThreadId);
+  // An explicit `null`/empty `chat_active_thread_id` means "no active topic";
+  // only a snapshot that omits the field keeps the previous selection.
+  const nextActive = Object.prototype.hasOwnProperty.call(data, 'chat_active_thread_id')
+    ? rawActive
+    : state.chatActiveThreadId;
+  // The first snapshot replaces whatever pre-load state existed (and clears
+  // any stream/typing left over from a replay); switching topics must also
+  // REPLACE the transcript: merging the new topic's messages over the old
+  // one would show two conversations at once.  A switch from no active topic
+  // (null -> id) counts too.
+  const switched = firstLoad || nextActive !== state.chatActiveThreadId;
   if (switched) discardPendingDeltas();
   const events = dedupeEvents([
     ...(Array.isArray(data.events) ? data.events : []),
@@ -580,12 +756,43 @@ export function applyEvent(event: SfoEvent): void {
 
   const type = String(event.type || '');
   const data = event.data || {};
+  // The boot snapshot must land before any chat state is derived from the
+  // replay window: an SSE backlog carries background topics' deltas and
+  // messages, and without an active topic id they would be taken as the
+  // visible transcript and leave the UI permanently busy.
+  if (!state.loaded && type.startsWith('chat.')) return;
   const [head] = type.split('.');
   const eventThread = typeof data.thread_id === 'string' ? data.thread_id : '';
   // Events without a topic id are legacy/local and belong to the active topic;
-  // an event for a background topic must never leak into the visible stream.
-  const forActive = !eventThread || !state.chatActiveThreadId
-    || eventThread === state.chatActiveThreadId;
+  // a thread-scoped event must match the active topic, and while no topic is
+  // active yet it can never be treated as the visible conversation.
+  const forActive = eventThread
+    ? Boolean(state.chatActiveThreadId) && eventThread === state.chatActiveThreadId
+    : true;
+
+  if (type === 'approval.timeout') {
+    const entry = approvalTimeoutFromEvent(event);
+    const key = entry ? approvalTimeoutKey(entry) : '';
+    const dismissed = Boolean(entry && key && dismissedTimeoutKeys.has(key));
+    const alreadyKnown = Boolean(entry && key
+      && (dismissed
+        || state.approvalTimeouts.some((item) => approvalTimeoutKey(item) === key)));
+    setState({
+      ...(entry && !dismissed
+        ? { approvalTimeouts: mergeApprovalTimeouts([entry], state.approvalTimeouts) }
+        : {}),
+      events: dedupeEvents([...state.events, event]),
+      lastSeq: seq || state.lastSeq,
+    });
+    if (entry && !alreadyKnown) {
+      toast(t('approvals.timeout.toast', {
+        principal: entry.principal || '—',
+        capability: entry.capability || '—',
+      }), 'error', 9000);
+    }
+    scheduleRefresh(300);
+    return;
+  }
 
   if (type === 'chat.message') {
     const message = data as ChatMessage;
@@ -653,10 +860,13 @@ export function applyEvent(event: SfoEvent): void {
   if (type === 'chat.threads') {
     const threads = Array.isArray(data.threads)
       ? data.threads as ChatThread[] : state.chatThreads;
-    const nextActive = typeof data.active_thread_id === 'string'
-      && data.active_thread_id ? data.active_thread_id : state.chatActiveThreadId;
-    const switched = Boolean(state.chatActiveThreadId && nextActive
-      && nextActive !== state.chatActiveThreadId);
+    const nextActive = Object.prototype.hasOwnProperty.call(data, 'active_thread_id')
+      ? (typeof data.active_thread_id === 'string' && data.active_thread_id
+        ? data.active_thread_id : null)
+      : state.chatActiveThreadId;
+    // Also treat null -> first id as a switch: a pending stream from before
+    // the snapshot must not bleed into the newly active topic.
+    const switched = nextActive !== state.chatActiveThreadId;
     if (switched) discardPendingDeltas();
     setState({
       chatThreads: threads,
@@ -770,9 +980,32 @@ export function disconnectSSE(): void {
   setSse('offline');
 }
 
-/** Boot the console: snapshot first, then the live stream. */
+let bootPromise: Promise<unknown> | null = null;
+
+/**
+ * Boot the console: wait for the `/api/state` snapshot, then open the live
+ * stream from that snapshot's cursor.
+ *
+ * Opening SSE first used to replay the in-memory tail — including a
+ * background topic's deltas — against an empty active-topic id, which leaked
+ * the background reply into the visible bubble and left the UI busy forever.
+ * If the snapshot fails we still open SSE as a fallback; the store drops chat
+ * events until a snapshot lands, and retrying `bootStore()` reconnects from
+ * the new snapshot cursor.
+ */
 export function bootStore(): Promise<unknown> {
-  const ready = loadState().catch(() => null);
-  connectSSE();
-  return ready;
+  if (bootPromise) return bootPromise;
+  bootPromise = (async () => {
+    let snapshot: unknown = null;
+    try {
+      snapshot = await loadState();
+    } catch {
+      snapshot = null;
+    }
+    connectSSE();
+    return snapshot;
+  })().finally(() => {
+    bootPromise = null;
+  });
+  return bootPromise;
 }

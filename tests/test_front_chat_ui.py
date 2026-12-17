@@ -130,7 +130,7 @@ class StopAndBusyTests(unittest.TestCase):
         self.assertIn("isStreaming={busy}", self.screen)
         self.assertIn("if (!value || busy) return;", self.screen)
         self.assertIn("pendingSince", self.screen)
-        self.assertIn("api.getChat(1, activeThreadId || undefined)", self.screen)
+        self.assertIn("api.getChat(200, activeThreadId || undefined)", self.screen)
         self.assertIn("chat.placeholder_busy", self.screen)
         # Enter during a reply must put the typed text back, not drop it.
         self.assertIn("window.setTimeout(() => setDraftFor(draftKey, value), 0);", self.screen)
@@ -175,6 +175,147 @@ class ResponsiveLayoutTests(unittest.TestCase):
         main = read(CHAT / "index.tsx")
         self.assertIn("useMediaQuery('(min-width: 1180px)')", main)
         self.assertIn("end={isWide ? (", main)
+
+
+class PatrolNoiseTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.work_panel = read(CHAT / "WorkPanel.tsx")
+        cls.events_screen = read(SCREENS / "events" / "index.tsx")
+        cls.events_model = read(SCREENS / "events" / "model.ts")
+        cls.events_keys = read(SRC / "i18n" / "keys" / "events.ts")
+
+    def test_work_panel_filters_patrol_and_lease_heartbeats(self) -> None:
+        block = self.work_panel[self.work_panel.index("const EPHEMERAL_EVENTS = new Set(["):]
+        block = block[:block.index("]);")]
+        for marker in ("'autonomy.patrol.started'", "'autonomy.patrol.completed'",
+                       "'lease.renewed'", "'chat.threads'"):
+            self.assertIn(marker, block)
+        self.assertIn("!EPHEMERAL_EVENTS.has(event.type)", self.work_panel)
+        # Existing delta filters stay intact for the Agentry/pi streams.
+        self.assertIn("'pi.delta', 'pi.thinking.delta', 'pi.tool.delta'", self.work_panel)
+
+    def test_events_screen_hides_patrol_heartbeats_by_default(self) -> None:
+        self.assertIn("const [hidePatrol, setHidePatrol] = useState(true);", self.events_screen)
+        self.assertIn("if (!matchesPatrolVisibility(row, hidePatrol)) return false;", self.events_screen)
+        self.assertIn("[rows, clearedSeq, hidePatrol, type, project, needle]", self.events_screen)
+        self.assertIn("<Switch", self.events_screen)
+        self.assertIn("label={t('events.filter.hide_patrol')}", self.events_screen)
+        self.assertIn("labelTooltip={t('events.filter.hide_patrol.hint')}", self.events_screen)
+        self.assertIn("onClick={() => setHidePatrol(false)}", self.events_screen)
+        self.assertIn("events.empty.patrol.title", self.events_screen)
+        self.assertIn("events.filter.show_patrol", self.events_screen)
+        # Pure helpers describe the patrol heartbeat filter.
+        self.assertIn("export const PATROL_EVENT_PREFIX = 'autonomy.patrol.';", self.events_model)
+        self.assertIn("export function isPatrolHeartbeat", self.events_model)
+        self.assertIn("export function matchesPatrolVisibility", self.events_model)
+        self.assertIn("startsWith(PATROL_EVENT_PREFIX)", self.events_model)
+
+    def test_patrol_filter_dictionary_keys_are_bilingual(self) -> None:
+        zh, en = split_pair(self.events_keys)
+        for key in ("events.filter.hide_patrol", "events.filter.hide_patrol.hint",
+                    "events.filter.show_patrol", "events.empty.patrol.title",
+                    "events.empty.patrol.text"):
+            with self.subTest(key=key):
+                self.assertIn(f"'{key}'", zh)
+                self.assertIn(f"'{key}'", en)
+        self.assertIn("autonomy.patrol.*", zh)
+        self.assertIn("autonomy.patrol.*", en)
+
+
+class ApprovalTimeoutVisibilityTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.store = read(SRC / "state" / "store.ts")
+        cls.screen = read(SCREENS / "approvals" / "index.tsx")
+        cls.types = read(SCREENS / "approvals" / "types.ts")
+        cls.keys = read(SRC / "i18n" / "keys" / "approvals.ts")
+
+    def test_store_records_timeouts_and_raises_an_error_toast(self) -> None:
+        for marker in (
+            "export interface ApprovalTimeout",
+            "approvalTimeouts: ApprovalTimeout[];",
+            "export function approvalTimeoutFromEvent",
+            "export function approvalTimeoutKey",
+            "export function mergeApprovalTimeouts",
+            "export function applyApprovalTimeouts",
+            "export function dismissApprovalTimeouts",
+            "MAX_APPROVAL_TIMEOUTS",
+            "if (type === 'approval.timeout')",
+            "const entry = approvalTimeoutFromEvent(event);",
+            "approvalTimeouts: mergeApprovalTimeouts([entry], state.approvalTimeouts)",
+            "toast(t('approvals.timeout.toast', {",
+            "principal: entry.principal || '—',",
+            "capability: entry.capability || '—',",
+            "}), 'error', 9000);",
+            "scheduleRefresh(300);",
+            "dismissedTimeoutKeys",
+        ):
+            self.assertIn(marker, self.store, f"store timeout handling lost: {marker}")
+        # A replayed timeout (same request id) must not duplicate or re-toast.
+        self.assertIn("const alreadyKnown = Boolean(entry && key", self.store)
+        self.assertIn("if (entry && !alreadyKnown) {", self.store)
+
+    def test_approvals_screen_shows_a_dismissable_timeout_banner(self) -> None:
+        for marker in (
+            "const selApprovalTimeouts",
+            "const timeouts = useStore(selApprovalTimeouts);",
+            "if (Array.isArray(record.timeouts)) applyApprovalTimeouts(record.timeouts);",
+            "const timeoutColumns: TableColumn<ApprovalTimeoutRow>[]",
+            "approvals.timeout.banner.title",
+            "approvals.timeout.banner.text",
+            "approvals.timeout.col.time",
+            "approvals.timeout.col.principal",
+            "approvals.timeout.col.capability",
+            "approvals.timeout.col.request",
+            "approvals.timeout.dismiss",
+            "status=\"error\"",
+            "isDismissable",
+            "dismissLabel={t('approvals.timeout.dismiss')}",
+            "onDismiss={() => dismissApprovalTimeouts()}",
+            "collapsible={{ defaultIsOpen: true }}",
+            "approvalTimeoutKey(row)",
+            "fmtDateTime(row.expired_at)",
+            "row.principal",
+            "row.capability",
+            "row.request_id",
+        ):
+            self.assertIn(marker, self.screen, f"approvals timeout banner lost: {marker}")
+        self.assertIn("export type ApprovalTimeoutRow", self.types)
+        self.assertIn("ApprovalTimeout", self.types)
+
+    def test_timeout_dictionary_keys_are_bilingual_with_placeholders(self) -> None:
+        zh, en = split_pair(self.keys)
+        for key in ("approvals.timeout.toast", "approvals.timeout.banner.title",
+                    "approvals.timeout.banner.text", "approvals.timeout.col.time",
+                    "approvals.timeout.col.principal", "approvals.timeout.col.capability",
+                    "approvals.timeout.col.request", "approvals.timeout.dismiss"):
+            with self.subTest(key=key):
+                self.assertIn(f"'{key}'", zh)
+                self.assertIn(f"'{key}'", en)
+        for placeholder in ("{principal}", "{capability}"):
+            self.assertIn(placeholder, zh)
+            self.assertIn(placeholder, en)
+        self.assertIn("{n}", zh)
+        self.assertIn("{n}", en)
+
+
+class DeadCodeAndExampleCleanupTests(unittest.TestCase):
+    def test_placeholder_component_is_gone(self) -> None:
+        self.assertFalse((SRC / "ui" / "Placeholder.tsx").exists())
+        for path in sorted(SRC.rglob("*.ts*")):
+            self.assertNotIn("Placeholder", read(path), f"{path} still mentions Placeholder")
+
+    def test_shell_run_examples_are_fixed_to_shell_exec(self) -> None:
+        rule_dialog = read(SCREENS / "approvals" / "RuleDialog.tsx")
+        keys = read(SRC / "i18n" / "keys" / "approvals.ts")
+        self.assertIn('placeholder="fs.write / shell.exec / *"', rule_dialog)
+        self.assertIn("fs.write、shell.exec", keys)
+        self.assertIn("fs.write or shell.exec", keys)
+        self.assertNotIn("shell.run", rule_dialog)
+        self.assertNotIn("shell.run", keys)
+        for path in sorted(SRC.rglob("*.ts*")):
+            self.assertNotIn("shell.run", read(path), f"{path} still advertises shell.run")
 
 
 if __name__ == "__main__":

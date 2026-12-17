@@ -7,7 +7,7 @@
  * signature so it satisfies Astryx Table's `Record<string, unknown>` rows.
  */
 
-import type { Approval, Rule } from '../../state/store';
+import type { Approval, ApprovalTimeout, Rule } from '../../state/store';
 
 export type ApprovalRow = Approval & {
   preview_full?: string;
@@ -19,6 +19,11 @@ export type ApprovalRow = Approval & {
 };
 
 export type RuleRow = Rule & {
+  [key: string]: unknown;
+};
+
+/** Timeout rows come from the store; the index signature fits Astryx Table. */
+export type ApprovalTimeoutRow = ApprovalTimeout & {
   [key: string]: unknown;
 };
 

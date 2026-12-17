@@ -28,18 +28,33 @@ import { ArrowPathIcon, PlusIcon, ShieldCheckIcon, TrashIcon } from '@heroicons/
 import { api, isUnsupported } from '../../api/client';
 import { t } from '../../i18n';
 import { useCanWrite } from '../../session';
-import { loadState, useStore, type SfoState } from '../../state/store';
+import {
+  applyApprovalTimeouts,
+  approvalTimeoutKey,
+  dismissApprovalTimeouts,
+  loadState,
+  useStore,
+  type SfoState,
+} from '../../state/store';
 import { fmtCountdown, fmtDateTime, statusLabel, statusTone } from '../../ui/format';
 import { Page } from '../../ui/Page';
 import { toast, toastError } from '../../ui/toast';
 import { ApprovalDetailDialog } from './ApprovalDetailDialog';
 import { RuleDialog } from './RuleDialog';
 import { badgeVariant, modeLabel, scopeInline, RiskBadge, useNow } from './common';
-import type { ApprovalRow, DecidedFilter, DecidedRow, RuleRow } from './types';
+import type {
+  ApprovalRow,
+  ApprovalTimeoutRow,
+  DecidedFilter,
+  DecidedRow,
+  RuleRow,
+} from './types';
 
 /* Stable selectors: a new array every render would loop `useSyncExternalStore`. */
 const selApprovals = (s: SfoState): ApprovalRow[] => s.approvals as unknown as ApprovalRow[];
 const selProjects = (s: SfoState): SfoState['projects'] => s.projects;
+const selApprovalTimeouts = (s: SfoState): ApprovalTimeoutRow[] =>
+  s.approvalTimeouts as unknown as ApprovalTimeoutRow[];
 
 function rowsOf<T>(payload: unknown, key: string): T[] {
   const record = payload && typeof payload === 'object' ? payload as Record<string, unknown> : {};
@@ -53,6 +68,7 @@ const MAX_DECIDED = 50;
 
 export default function ApprovalsScreen(): ReactNode {
   const approvals = useStore(selApprovals);
+  const timeouts = useStore(selApprovalTimeouts);
   const projects = useStore(selProjects);
   const canWrite = useCanWrite();
   const now = useNow(1000);
@@ -98,6 +114,11 @@ export default function ApprovalsScreen(): ReactNode {
     setDecided([]);
     try {
       const payload = await api.getApprovals(filter === 'all' ? '' : filter);
+      // The same response carries the bounded timeout queue (older backends
+      // may omit it; SSE events still feed the same store slice).
+      const record = payload && typeof payload === 'object'
+        ? payload as Record<string, unknown> : {};
+      if (Array.isArray(record.timeouts)) applyApprovalTimeouts(record.timeouts);
       // `all` is the unfiltered list, which still contains pending requests:
       // this section is the decision history, so drop them.
       const rows = rowsOf<DecidedRow>(payload, 'approvals')
@@ -360,6 +381,57 @@ export default function ApprovalsScreen(): ReactNode {
     },
   ];
 
+  const timeoutColumns: TableColumn<ApprovalTimeoutRow>[] = [
+    {
+      key: 'expired_at',
+      header: t('approvals.timeout.col.time'),
+      width: pixel(150),
+      renderCell: (row) => (
+        <VStack gap={0.5}>
+          <Text size="sm" hasTabularNumbers>{fmtDateTime(row.expired_at)}</Text>
+          {row.source ? <Text size="xsm" color="secondary">{row.source}</Text> : null}
+        </VStack>
+      ),
+    },
+    {
+      key: 'principal',
+      header: t('approvals.timeout.col.principal'),
+      width: pixel(150),
+      renderCell: (row) => (
+        <Text type="code" size="sm" maxLines={1}>{row.principal || '—'}</Text>
+      ),
+    },
+    {
+      key: 'capability',
+      header: t('approvals.timeout.col.capability'),
+      width: proportional(2),
+      renderCell: (row) => {
+        const project = projects.find((item) => item.id === row.project_id);
+        return (
+          <VStack gap={0.5}>
+            <HStack gap={1.5} align="center" wrap="wrap">
+              <Text type="code" size="sm" maxLines={1}>{row.capability || '—'}</Text>
+              {row.risk ? <RiskBadge risk={row.risk} /> : null}
+            </HStack>
+            {project || row.project_id ? (
+              <Text size="xsm" color="secondary" maxLines={1}>
+                {project?.name || row.project_id || ''}
+              </Text>
+            ) : null}
+          </VStack>
+        );
+      },
+    },
+    {
+      key: 'request_id',
+      header: t('approvals.timeout.col.request'),
+      width: proportional(1.4),
+      renderCell: (row) => (
+        <Text type="code" size="xsm" maxLines={1}>{row.request_id || '—'}</Text>
+      ),
+    },
+  ];
+
   return (
     <Page
       title={t('approvals.title')}
@@ -378,6 +450,31 @@ export default function ApprovalsScreen(): ReactNode {
       )}
     >
       <VStack gap={4}>
+        {timeouts.length ? (
+          <Banner
+            status="error"
+            container="section"
+            title={t('approvals.timeout.banner.title')}
+            description={t('approvals.timeout.banner.text', { n: timeouts.length })}
+            isDismissable
+            dismissLabel={t('approvals.timeout.dismiss')}
+            onDismiss={() => dismissApprovalTimeouts()}
+            collapsible={{ defaultIsOpen: true }}
+          >
+            <VStack padding={3}>
+              <Table
+                data={timeouts}
+                columns={timeoutColumns}
+                idKey={(row) => approvalTimeoutKey(row)}
+                density="compact"
+                dividers="rows"
+                textOverflow="truncate"
+                verticalAlign="middle"
+              />
+            </VStack>
+          </Banner>
+        ) : null}
+
         {!canWrite ? (
           <Banner
             status="warning"

@@ -127,7 +127,7 @@ export function RuleDialog({ isOpen, onClose, onCreated }: RuleDialogProps): Rea
           />
           <TextInput
             label={t('approvals.rule.field.capability')}
-            placeholder="fs.write / shell.run / *"
+            placeholder="fs.write / shell.exec / *"
             value={capability}
             onChange={setCapability}
             description={t('approvals.rule.field.capability.hint')}

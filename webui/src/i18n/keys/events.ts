@@ -31,6 +31,9 @@ export const zh = {
   'events.filter.limit': '条数',
   'events.limit.option': '{n} 条',
   'events.filter.clear': '清空过滤',
+  'events.filter.hide_patrol': '隐藏巡检心跳',
+  'events.filter.hide_patrol.hint': '默认隐藏 autonomy.patrol.* 巡检事件；关闭开关可查看巡检明细',
+  'events.filter.show_patrol': '显示巡检事件',
 
   /* event types */
   'events.type.all': '全部',
@@ -61,6 +64,8 @@ export const zh = {
   'events.empty.filtered.text': '换一个事件类型、项目或搜索条件。',
   'events.empty.cleared.title': '本地视图已清空',
   'events.empty.cleared.text': '新事件会继续出现在这里；服务端保存的历史记录不受影响。',
+  'events.empty.patrol.title': '巡检心跳已隐藏',
+  'events.empty.patrol.text': '当前事件都是 autonomy.patrol.* 巡检心跳；关闭「隐藏巡检心跳」即可查看。',
 
   /* expanded row */
   'events.detail.data': '事件数据',
@@ -97,6 +102,9 @@ export const en = {
   'events.filter.limit': 'Limit',
   'events.limit.option': '{n} rows',
   'events.filter.clear': 'Clear filters',
+  'events.filter.hide_patrol': 'Hide patrol heartbeats',
+  'events.filter.hide_patrol.hint': 'Hides autonomy.patrol.* patrol events by default; turn it off to inspect patrol details',
+  'events.filter.show_patrol': 'Show patrol events',
 
   /* event types */
   'events.type.all': 'All',
@@ -127,6 +135,8 @@ export const en = {
   'events.empty.filtered.text': 'Try another event type, project or search term.',
   'events.empty.cleared.title': 'Local view cleared',
   'events.empty.cleared.text': 'New events keep arriving here; the history stored on the server is untouched.',
+  'events.empty.patrol.title': 'Patrol heartbeats hidden',
+  'events.empty.patrol.text': 'All current events are autonomy.patrol.* heartbeats; turn off “Hide patrol heartbeats” to see them.',
 
   /* expanded row */
   'events.detail.data': 'Event data',

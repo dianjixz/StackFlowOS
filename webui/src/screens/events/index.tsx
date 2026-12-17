@@ -22,6 +22,7 @@ import { MetadataList, MetadataListItem } from '@astryxdesign/core/MetadataList'
 import { SegmentedControl, SegmentedControlItem } from '@astryxdesign/core/SegmentedControl';
 import { Selector } from '@astryxdesign/core/Selector';
 import { StatusDot } from '@astryxdesign/core/StatusDot';
+import { Switch } from '@astryxdesign/core/Switch';
 import {
   Table,
   pixel,
@@ -43,7 +44,9 @@ import {
   EVENT_TYPES,
   LIMITS,
   dotVariant,
+  isPatrolHeartbeat,
   matchesSearch,
+  matchesPatrolVisibility,
   matchesType,
   projectLabel,
   toEventRow,
@@ -107,6 +110,10 @@ export default function EventsScreen(_props: ScreenProps): ReactNode {
   const [project, setProject] = useState('');
   const [query, setQuery] = useState('');
   const [limit, setLimit] = useState('200');
+  // Patrol heartbeats (autonomy.patrol.*) fire on every loop tick and drown
+  // out substantive events in the 300-row live window; hide them by default
+  // and let the operator opt in.
+  const [hidePatrol, setHidePatrol] = useState(true);
   const [paused, setPaused] = useState(false);
   const [frozenSeq, setFrozenSeq] = useState(0);
   const [clearedSeq, setClearedSeq] = useState(0);
@@ -149,10 +156,11 @@ export default function EventsScreen(_props: ScreenProps): ReactNode {
 
   const eligible = useMemo(() => rows.filter((row) => {
     if (clearedSeq && row.seq <= clearedSeq) return false;
+    if (!matchesPatrolVisibility(row, hidePatrol)) return false;
     if (!matchesType(row, type)) return false;
     if (project && row.project_id !== project) return false;
     return matchesSearch(row, needle);
-  }), [rows, clearedSeq, type, project, needle]);
+  }), [rows, clearedSeq, hidePatrol, type, project, needle]);
 
   const filtered = useMemo(() => {
     const newestFirst = [...eligible].sort((left, right) => right.seq - left.seq);
@@ -163,6 +171,8 @@ export default function EventsScreen(_props: ScreenProps): ReactNode {
   const maxSeq = useMemo(() => rows.reduce((max, row) => Math.max(max, row.seq), 0), [rows]);
   const newSincePause = paused ? eligible.filter((row) => row.seq > frozenSeq).length : 0;
   const hasFilters = type !== 'all' || Boolean(project) || Boolean(query);
+  const onlyPatrolEvents = rows.length > 0 && rows.every((row) => isPatrolHeartbeat(row.type));
+  const patrolHidden = hidePatrol && onlyPatrolEvents && eligible.length === 0 && !hasFilters;
 
   const togglePause = (): void => {
     if (paused) {
@@ -251,6 +261,21 @@ export default function EventsScreen(_props: ScreenProps): ReactNode {
       description={t('events.empty.cleared.text')}
       icon={<Icon icon={BoltIcon} size="lg" />}
       isCompact
+    />
+  ) : patrolHidden ? (
+    <EmptyState
+      title={t('events.empty.patrol.title')}
+      description={t('events.empty.patrol.text')}
+      icon={<Icon icon={BoltIcon} size="lg" />}
+      isCompact
+      actions={(
+        <Button
+          label={t('events.filter.show_patrol')}
+          variant="secondary"
+          size="sm"
+          onClick={() => setHidePatrol(false)}
+        />
+      )}
     />
   ) : (
     <EmptyState
@@ -355,6 +380,12 @@ export default function EventsScreen(_props: ScreenProps): ReactNode {
             <Badge label={t('events.new_since_pause', { n: newSincePause })} variant="info" />
           ) : null}
           {paused ? <Text size="xsm" color="secondary">{t('events.paused_hint')}</Text> : null}
+          <Switch
+            label={t('events.filter.hide_patrol')}
+            value={hidePatrol}
+            onChange={setHidePatrol}
+            labelTooltip={t('events.filter.hide_patrol.hint')}
+          />
         </HStack>
 
         <Table

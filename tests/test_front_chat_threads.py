@@ -8,6 +8,7 @@ replaces (not merges) the transcript, and per-topic drafts survive a switch.
 
 from __future__ import annotations
 
+import json
 import unittest
 
 from tests._frontend import SRC, read, split_pair
@@ -23,6 +24,8 @@ class ChatTopicsFrontendTests(unittest.TestCase):
         cls.client = read(SRC / "api" / "client.ts")
         cls.screen = read(CHAT / "index.tsx")
         cls.keys = read(SRC / "i18n" / "keys" / "chat.ts")
+        cls.package = json.loads(read(SRC.parent / "package.json"))
+        cls.behavior_test = read(SRC.parent / "tests" / "store-behavior.test.mjs")
         cls.api_py = (ROOT / "stackflowos" / "web" / "api.py").read_text("utf-8")
         cls.chat_py = (ROOT / "stackflowos" / "session" / "chat.py").read_text("utf-8")
 
@@ -34,13 +37,84 @@ class ChatTopicsFrontendTests(unittest.TestCase):
         self.assertIn("chatThreads: threads,", self.store)
         self.assertIn("chatActiveThreadId: nextActive,", self.store)
         # A switch replaces the transcript and drops stale stream state.
-        self.assertIn("const switched = Boolean(state.loaded && state.chatActiveThreadId", self.store)
+        self.assertIn("const switched = firstLoad || nextActive !== state.chatActiveThreadId;", self.store)
+        self.assertIn("const switched = nextActive !== state.chatActiveThreadId;", self.store)
         self.assertIn("chat: switched", self.store)
         self.assertIn("discardPendingDeltas()", self.store)
         self.assertIn("if (switched) scheduleRefresh(0);", self.store)
         # Events are scoped to the active topic.
-        self.assertIn("const forActive = !eventThread || !state.chatActiveThreadId", self.store)
+        self.assertIn("const forActive = eventThread", self.store)
+        self.assertIn("Boolean(state.chatActiveThreadId) && eventThread === state.chatActiveThreadId", self.store)
         self.assertIn("if (!forActive) {", self.store)
+
+    def test_boot_waits_for_snapshot_and_guards_the_chat_backlog(self) -> None:
+        # Startup fetches /api/state first, then opens SSE from the snapshot
+        # cursor; a failed snapshot still opens SSE as a fallback.
+        boot = self.store[self.store.index("export function bootStore"):]
+        self.assertIn("snapshot = await loadState();", boot)
+        self.assertLess(
+            boot.index("snapshot = await loadState();"),
+            boot.index("connectSSE();"),
+            "SSE must open only after the snapshot request resolved",
+        )
+        self.assertIn("snapshot = null;", boot)
+        self.assertIn("bootPromise", boot)
+        self.assertIn("if (bootPromise) return bootPromise;", boot)
+        # Pre-snapshot chat backlog is dropped (no visible stream/typing/steps
+        # even when there is no active topic id yet).
+        self.assertIn("if (!state.loaded && type.startsWith('chat.')) return;", self.store)
+        # The first snapshot replaces chat and clears leftover stream state.
+        snapshot_block = self.store[self.store.index("export function applySnapshot"):]
+        snapshot_block = snapshot_block[:snapshot_block.index("export function applyConfig")]
+        self.assertIn("const firstLoad = !state.loaded;", snapshot_block)
+        self.assertIn("const switched = firstLoad || nextActive !== state.chatActiveThreadId;", snapshot_block)
+        self.assertIn("if (switched) discardPendingDeltas();", snapshot_block)
+        self.assertIn("chat: switched", snapshot_block)
+        self.assertIn("stream: { active: false", snapshot_block)
+        self.assertIn("typing: false,", snapshot_block)
+        self.assertIn("chatSteps: [],", snapshot_block)
+        # The offline retry path re-runs bootStore (reconnect from new cursor).
+        app = read(SRC / "App.tsx")
+        self.assertIn("bootStore().finally(() => setBusy(false))", app)
+
+    def test_chat_screen_loads_200_message_history_and_merges_it(self) -> None:
+        self.assertIn("api.getChat(200, activeThreadId || undefined)", self.screen)
+        self.assertIn("applyChatHistory(data as ChatHistoryPayload, requestedThreadId)", self.screen)
+        self.assertIn("if (result.accepted) setServerBusy(Boolean(result.busy));", self.screen)
+        # Store helper merges by id, accepts only the still-active topic and
+        # returns the server busy flag.
+        self.assertIn("export function applyChatHistory(", self.store)
+        self.assertIn("if (requested !== active) return rejected;", self.store)
+        self.assertIn("if (responseThread && responseThread !== active) return rejected;", self.store)
+        self.assertIn("const incoming = Array.isArray(payload.messages) ? payload.messages : [];", self.store)
+        self.assertIn("const messages = mergeChat(incoming, state.chat);", self.store)
+        self.assertIn("busy: Boolean(payload.busy),", self.store)
+        # The 30-row render window stays in place; all 200 rows remain reachable.
+        self.assertIn("const MESSAGE_WINDOW = 30;", self.screen)
+        self.assertIn("messages.slice(-visibleCount)", self.screen)
+        self.assertIn("chat.load_older", self.screen)
+
+    def test_store_behavior_suite_runs_under_npm_test(self) -> None:
+        script = self.package["scripts"]["test"]
+        self.assertIn("--test", script)
+        self.assertIn("tests/*.test.mjs", script)
+        self.assertNotIn("tests/pi-event-window.test.mjs", script,
+                         "the test script must run every suite, not only the pi one")
+        self.assertIn("node:test", self.behavior_test)
+        self.assertIn("from 'esbuild'", self.behavior_test)
+        for marker in (
+            "bootStore waits for /api/state before opening SSE",
+            "pre-snapshot chat backlog never leaks",
+            "bootStore still opens SSE as a fallback",
+            "forActive ignores thread-scoped events",
+            "chat.threads switch discards pending deltas",
+            "chat.threads null -> id switch and snapshot switch",
+            "applyChatHistory merges 200 messages",
+            "approval.timeout records recent timeouts",
+            "patrol heartbeat visibility hides only autonomy.patrol.* events",
+        ):
+            self.assertIn(marker, self.behavior_test, f"store behavior test lost: {marker}")
+        self.assertTrue((SRC.parent / "tests" / "pi-event-window.test.mjs").is_file())
 
     def test_client_exposes_topic_endpoints(self) -> None:
         for call in ("getChatThreads", "createChatThread", "activateChatThread",
@@ -87,7 +161,7 @@ class ChatTopicsFrontendTests(unittest.TestCase):
         self.assertIn("api.sendChat(value, threadId)", self.screen)
         self.assertIn("api.cancelChat(activeThreadId || undefined)", self.screen)
         self.assertIn("Boolean(activeThread?.busy)", self.screen)
-        self.assertIn("api.getChat(1, activeThreadId || undefined)", self.screen)
+        self.assertIn("api.getChat(200, activeThreadId || undefined)", self.screen)
 
     def test_topic_dictionary_keys_are_bilingual_and_used(self) -> None:
         zh, en = split_pair(self.keys)

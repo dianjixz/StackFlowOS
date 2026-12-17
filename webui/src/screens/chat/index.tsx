@@ -45,10 +45,12 @@ import { api } from '../../api/client';
 import { t } from '../../i18n';
 import {
   addLocalChat,
+  applyChatHistory,
   clearChatSteps,
   loadState,
   removeChatMessage,
   useStore,
+  type ChatHistoryPayload,
   type ChatMessage,
   type ChatThread,
   type SfoState,
@@ -133,8 +135,16 @@ export default function ChatScreen(_props: ScreenProps): ReactNode {
 
   useEffect(() => {
     let alive = true;
-    api.getChat(1, activeThreadId || undefined)
-      .then((data) => { if (alive) setServerBusy(Boolean((data as { busy?: boolean }).busy)); })
+    const requestedThreadId = activeThreadId;
+    // The snapshot only carries the most recent 80 messages; pull up to 200
+    // for the active topic and merge them without dropping SSE arrivals.  A
+    // response for a topic that is no longer active is ignored by the helper.
+    api.getChat(200, activeThreadId || undefined)
+      .then((data) => {
+        if (!alive) return;
+        const result = applyChatHistory(data as ChatHistoryPayload, requestedThreadId);
+        if (result.accepted) setServerBusy(Boolean(result.busy));
+      })
       .catch(() => { /* the stream itself is the primary liveness source */ });
     return () => { alive = false; };
   }, [sse, activeThreadId]);
@@ -145,6 +155,9 @@ export default function ChatScreen(_props: ScreenProps): ReactNode {
     // (calling resetStream here could race the new topic's first delta).
     setVisibleCount(MESSAGE_WINDOW);
     setPendingSince(null);
+    // The new topic's history response carries its own busy flag; don't keep
+    // the previous topic's busy/Stop state while it loads.
+    setServerBusy(false);
   }, [activeThreadId]);
 
   useEffect(() => {

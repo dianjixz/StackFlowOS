@@ -31,8 +31,7 @@ import {
 } from '@heroicons/react/24/outline';
 import { useMediaQuery } from '@astryxdesign/core/hooks';
 import { t, useLang, useT, setLang } from './i18n';
-import { loadState, useStore, type SfoState } from './state/store';
-import { bootStore } from './state/store';
+import { bootStore, useStore, type SfoState } from './state/store';
 import { canWrite, initAuthGate, loadSessions, signOut, useAuth, useBlocked } from './session';
 import { fmtClock } from './ui/format';
 import { ToastHost } from './ui/toast';
@@ -261,7 +260,7 @@ function OfflineScreen({ error }: { error: unknown }): ReactNode {
               isLoading={busy}
               onClick={() => {
                 setBusy(true);
-                loadState().finally(() => setBusy(false));
+                bootStore().finally(() => setBusy(false));
               }}
             />
           )}

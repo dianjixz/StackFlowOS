@@ -41,6 +41,9 @@ const ACTIVE_AGENT_STATUSES = new Set(['working', 'waiting', 'idle', 'spawning']
 const EPHEMERAL_EVENTS = new Set([
   'chat.delta', 'chat.typing', 'agent.chat.delta', 'agent.chat.typing',
   'pi.delta', 'pi.thinking.delta', 'pi.tool.delta', 'chat.threads',
+  // Patrol heartbeats and lease renewals fire every loop tick; the work
+  // panel should surface substantive events instead of a 2-row heartbeat log.
+  'autonomy.patrol.started', 'autonomy.patrol.completed', 'lease.renewed',
 ]);
 const STATUS_RANK: Record<string, number> = { active: 0, review: 1, degraded: 2, planning: 3, done: 4, archived: 5 };
 
