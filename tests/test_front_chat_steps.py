@@ -33,8 +33,11 @@ class ChatStepsAndStreamingTest(unittest.TestCase):
 
     # -- backend ----------------------------------------------------------
     def test_the_reply_meta_carries_the_steps(self) -> None:
-        self.assertIn('meta["tools"] = list(self._turn_steps)', self.chat_py)
-        self.assertIn("self._turn_steps.append(", self.chat_py)
+        # Steps live on the per-turn ContextVar now (parallel topics must not
+        # share one list); the persisted meta still carries them.
+        self.assertIn('meta["tools"] = list(turn.steps)', self.chat_py)
+        self.assertIn("turn.steps.append(", self.chat_py)
+        self.assertIn("class TurnState:", self.chat_py)
         # A streamed suffix must not skip persistence (the "lost message" bug).
         self.assertNotIn(
             "replaying it would double it.\n            return", self.chat_py)

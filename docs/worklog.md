@@ -747,3 +747,42 @@
    不再每个 delta 重渲染整屏；WorkPanel 改选“非 ephemeral 最近 12 条”稳定切片（过滤
    `pi.delta/pi.thinking.delta/pi.tool.delta`），后台 Agent/pi 流式时不再拖着工作台重渲染。
    隔离实测 Agent 对话多工具回合：长任务 0、最大帧间隔 17ms（无控制台错误）。
+
+### 15:10–15:32 主对话多话题（多线程会话）
+
+用户：“那增加这个功能，让我能开启多个话题会话”。按方案 A 落地：
+
+- **数据模型**：`ChatThread`（id/title/title_auto/created_at/updated_at/archived/
+  messages/summary/usage/compacting）；`ChatService._threads` + 持久化 `_active_thread_id`；
+  `chat.json` 升级 v2（`threads` + `active_thread_id`，顶层继续镜像当前话题的
+  `messages`/`summary` 兼容旧读取与测试）；旧单线程文件迁移成固定标题「历史对话」，
+  200 条消息与摘要原样保留。
+- **并发与隔离**：`_tasks: thread_id → Task`，每话题同时一轮、不同话题可并行；
+  工具步骤/用量改走 `ContextVar(TurnState)`，`_prompt_history`/`_maybe_compact`/
+  `_emit_step` 默认取当前任务话题；`chat.message`/`chat.delta`/`chat.step`/
+  `chat.compacted` 都带 `thread_id`，另发 `chat.threads` 同步列表/当前话题。
+- **CRUD/规则**：新建（首条用户消息自动生成 ≤28 字标题，重命名后不覆盖）、切换
+  （激活持久化）、重命名（空标题 400）、归档（只读，发送 409；可恢复）、删除（忙时
+  409；删除/归档当前话题自动切到最近非归档，没有则新建空话题）；`busy(thread)` /
+  `cancel(thread)` 按话题；停止/取消只作用于该话题并落盘部分正文 +「（已停止本轮回复）」。
+- **REST**：`GET/POST /api/chat/threads`、`POST /api/chat/threads/{id}/activate`、
+  `PATCH/DELETE /api/chat/threads/{id}`；`/api/chat` 支持 `thread_id` 并返回
+  `thread/busy/thread_id`；`/api/state` 增 `chat_threads`、`chat_active_thread_id`。
+- **前端**：`store` 增 `chatThreads`/`chatActiveThreadId`；`chat.threads` 事件更新列表，
+  其它话题切换时清空旧记录、丢弃 pending delta、拉快照替换（不 merge）；event 按
+  `thread_id` 过滤，后台话题的 delta/step/message 不进入当前气泡。Chat 屏头部加话题
+  DropdownMenu（列表/当前标记/已归档区 + 新话题/重命名/归档/恢复/删除）与「新话题」
+  按钮；重命名 Dialog、删除 AlertDialog；归档话题输入区换成只读 Banner +「恢复话题」；
+  草稿按话题保存；`activeThread.busy` + `getChat(thread_id)` 使切到忙碌话题时可继续停止。
+- **测试**：`tests/test_chat_threads.py`（8 例：旧文件迁移、自动标题、归档只读/恢复、
+  删除与忙时保护、双话题并行且互不串上下文/事件、重启持久化用量/标题/当前话题、
+  HTTP 全流程 201/202/200/404）；`tests/test_front_chat_threads.py`（前端 store/API/
+  菜单/对话框/草稿/双语键 7 组）；旧 chat/compaction/cancel/web 测试全部保持通过。
+- **浏览器 E2E（隔离 hub + 真实 LLM，复制线上 200 条历史）**：迁移后「历史对话 200 条」→
+  新话题空态→发送后自动标题「话题甲第一条消息…」→切换/草稿保留→第二话题多工具回合
+  运行中切走（历史话题不被写入）→后台完成后切回结果完整→重命名「运行环境排查」→
+  归档（自动切话题、只读 Banner、无输入框）→切到已归档→恢复→删除（确认框后自动切换）
+  →刷新后当前话题/列表保持；控制台 0 错误。截图 `/tmp/topics-*.png`。
+  另测：多工具回合运行中切走，菜单显示「回复中」；切回忙碌话题时显示停止按钮，
+  点停止后落盘部分正文 +「（已停止本轮回复）」，可继续发送。
+- **全量**：1694 passed / 3 skipped / 851 subtests / 0 failed（`/tmp/sfo-full-pytest7.log`）。

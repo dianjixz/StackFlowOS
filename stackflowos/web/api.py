@@ -292,6 +292,11 @@ class WebAPI:
         r("GET", r"/api/chat", self.chat_history)
         r("POST", r"/api/chat", self.chat_send)
         r("POST", r"/api/chat/cancel", self.chat_cancel)
+        r("GET", r"/api/chat/threads", self.chat_threads_list)
+        r("POST", r"/api/chat/threads", self.chat_threads_create)
+        r("POST", r"/api/chat/threads/([^/]+)/activate", self.chat_thread_activate)
+        r("PATCH", r"/api/chat/threads/([^/]+)", self.chat_thread_update)
+        r("DELETE", r"/api/chat/threads/([^/]+)", self.chat_thread_delete)
 
         r("GET", r"/api/projects", self.projects_list)
         r("POST", r"/api/projects", self.projects_create)
@@ -396,19 +401,99 @@ class WebAPI:
 
     async def chat_history(self, match, query, body):
         limit = _int_query(query, "limit", 100, 1, 200)
-        busy = getattr(self.app.chat, "busy", None)
-        return _ok({"messages": self.app.chat.history(limit),
-                    "busy": bool(busy()) if callable(busy) else False})
+        thread_id = str(query.get("thread_id") or "").strip() or None
+        chat = self.app.chat
+        messages = (chat.history(limit, thread_id=thread_id)
+                    if thread_id else chat.history(limit))
+        busy = getattr(chat, "busy", None)
+        key = thread_id or getattr(chat, "active_thread_id", None)
+        busy_value = False
+        if callable(busy):
+            try:
+                busy_value = bool(busy(key) if key else busy())
+            except TypeError:
+                busy_value = bool(busy())
+        payload: dict = {"messages": messages, "busy": busy_value,
+                         "thread_id": key or ""}
+        card = getattr(chat, "thread_card", None)
+        if callable(card) and key:
+            try:
+                payload["thread"] = card(key)
+            except Exception:
+                pass
+        return _ok(payload)
 
     async def chat_send(self, match, query, body):
         text = str(body.get("text") or "").strip()
         if not text:
             raise BadRequest("text required")
-        message = await self.app.chat.send_user(text)
-        return _ok({"message_id": message["id"], "message": message}, 202)
+        thread_id = str(body.get("thread_id") or "").strip() or None
+        chat = self.app.chat
+        if thread_id:
+            message = await chat.send_user(text, thread_id=thread_id)
+        else:
+            message = await chat.send_user(text)
+        payload: dict = {"message_id": message["id"], "message": message}
+        active = getattr(chat, "active_thread_id", None)
+        if active is not None:
+            payload["active_thread_id"] = active
+        card = getattr(chat, "thread_card", None)
+        if callable(card):
+            try:
+                payload["thread"] = card(thread_id or active)
+            except Exception:
+                pass
+        return _ok(payload, 202)
 
     async def chat_cancel(self, match, query, body):
-        return _ok({"canceled": await self.app.chat.cancel()})
+        thread_id = str(body.get("thread_id") or "").strip() or None
+        chat = self.app.chat
+        if thread_id:
+            try:
+                canceled = await chat.cancel(thread_id=thread_id)
+            except TypeError:
+                canceled = await chat.cancel()
+        else:
+            canceled = await chat.cancel()
+        return _ok({"canceled": bool(canceled),
+                    "thread_id": thread_id or getattr(chat, "active_thread_id", "")})
+
+    # -- conversation topics ----------------------------------------------
+    async def chat_threads_list(self, match, query, body):
+        return _ok(self.app.chat.threads_state())
+
+    async def chat_threads_create(self, match, query, body):
+        title = body.get("title")
+        thread = self.app.chat.create_thread(
+            None if title is None else str(title))
+        payload = self.app.chat.threads_state()
+        payload["thread"] = self.app.chat.thread_card(thread.id)
+        return _ok(payload, 201)
+
+    async def chat_thread_activate(self, match, query, body):
+        thread = self.app.chat.activate_thread(match.group(1))
+        payload = self.app.chat.threads_state()
+        payload["thread"] = self.app.chat.thread_card(thread.id)
+        return _ok(payload)
+
+    async def chat_thread_update(self, match, query, body):
+        thread_id = match.group(1)
+        chat = self.app.chat
+        if "title" in body:
+            chat.rename_thread(thread_id, body.get("title"))
+        if "archived" in body:
+            chat.set_thread_archived(
+                thread_id, _as_bool(body.get("archived"), default=False))
+        payload = chat.threads_state()
+        payload["thread"] = chat.thread_card(thread_id)
+        return _ok(payload)
+
+    async def chat_thread_delete(self, match, query, body):
+        chat = self.app.chat
+        thread = chat.delete_thread(match.group(1))
+        payload = chat.threads_state()
+        payload["deleted"] = thread.id
+        return _ok(payload)
 
     async def projects_list(self, match, query, body):
         return _ok({"projects": [self.app.project_card(p.id)

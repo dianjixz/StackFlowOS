@@ -130,23 +130,23 @@ class StopAndBusyTests(unittest.TestCase):
         self.assertIn("isStreaming={busy}", self.screen)
         self.assertIn("if (!value || busy) return;", self.screen)
         self.assertIn("pendingSince", self.screen)
-        self.assertIn("api.getChat(1)", self.screen)
+        self.assertIn("api.getChat(1, activeThreadId || undefined)", self.screen)
         self.assertIn("chat.placeholder_busy", self.screen)
         # Enter during a reply must put the typed text back, not drop it.
-        self.assertIn("window.setTimeout(() => setDraft(value), 0);", self.screen)
+        self.assertIn("window.setTimeout(() => setDraftFor(draftKey, value), 0);", self.screen)
         zh, en = split_pair(self.keys)
         self.assertIn("'chat.placeholder_busy'", zh)
         self.assertIn("'chat.placeholder_busy'", en)
 
     def test_service_enforces_one_turn_and_cancel(self) -> None:
-        self.assertIn("def busy(self) -> bool:", self.chat_py)
-        self.assertIn("async def cancel(self) -> bool:", self.chat_py)
+        self.assertIn("def busy(self, thread_id: Any = None) -> bool:", self.chat_py)
+        self.assertIn("async def cancel(self, thread_id: Any = None) -> bool:", self.chat_py)
         self.assertIn("raise Conflict(", self.chat_py)
         self.assertIn("已停止本轮回复", self.chat_py)
         self.assertIn("except asyncio.CancelledError:", self.chat_py)
         self.assertIn('r("POST", r"/api/chat/cancel", self.chat_cancel)', self.api_py)
         self.assertIn("async def chat_cancel", self.api_py)
-        self.assertIn('"busy": bool(busy())', self.api_py)
+        self.assertIn('"busy": busy_value', self.api_py)
 
     def test_agent_chat_keeps_typed_text_when_busy(self) -> None:
         view = read(AGENTS / "ChatView.tsx")

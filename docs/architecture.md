@@ -354,12 +354,14 @@ plugin.loaded / plugin.unloaded / plugin.invalid
 mcp.connected / mcp.disconnected / mcp.tool.called
 llm.usage / llm.context.trimmed / approval.notified
 failure.detected / failure.action
-chat.message / chat.delta / chat.typing
+chat.message / chat.delta / chat.typing / chat.step / chat.threads
 agent.chat.message / agent.chat.delta / agent.chat.tool / agent.chat.state / agent.chat.thread
 memory.updated / demo.seeded
 ```
 
 事件 `data` 必须自包含：UI 不查库也能渲染一张卡片。
+主对话的 `chat.message` / `chat.delta` / `chat.step` / `chat.compacted` 均带 `thread_id`；
+`chat.threads` 携带 `{threads, active_thread_id}`，用于多标签页同步话题列表。
 金额/路径/命令等敏感预览放在 `preview` 字段，UI 原样展示。
 
 ---
@@ -513,6 +515,23 @@ class ApprovalRequest:
   `unit.list` → `unit_list`，`string?` 记为可选参数）；不支持时退回旧的
   `{"tool":…}` JSON 协议，工具结果以「工具结果：」消息回灌；
 * 步数用尽时如实说「用满了 N 步」，不假装完成。
+
+**多话题（`ChatThread`）**：`ChatService` 维护 `_threads`（id → 话题）和持久化的
+`_active_thread_id`。每个话题有独立 `messages`（≤200）、`ChatSummary`（滚动摘要）、
+`usage`、标题/归档标记；`chat.json` 升级为 v2（`threads` + `active_thread_id`），
+顶层仍镜像当前话题的 `messages`/`summary`。旧单线程文件自动迁移成「历史对话」。
+
+* 每话题同时只跑一轮回复（`_tasks: thread_id → Task`），不同话题可并行；当前回合的
+  工具步骤放在 `ContextVar`（`TurnState`）里，避免并发话题串步骤/串用量；
+  `_prompt_history()` / `_maybe_compact()` 默认取当前任务的话题，其次才是活动话题；
+* `_agent_loop` 里的 `chat.step` 与 `_reply` 的 `chat.delta` / `chat.message` 都带
+  `thread_id`；前端只把匹配当前话题的流折进可见气泡；
+* 话题 CRUD：`create_thread` / `activate_thread` / `rename_thread` /
+  `set_thread_archived` / `delete_thread`；归档话题只读；删除正在回复的话题返回 409；
+  删除/归档当前话题自动切到最近的非归档话题，若没有则新建空话题；
+* 新话题首条用户消息自动生成标题（≤28 字），重命名后不再自动覆盖；新建时可指定标题；
+* 停止按钮按话题取消（`POST /api/chat/cancel {thread_id}`）；取消时把部分正文 +
+  「（已停止本轮回复）」写入该话题并保留工具/思考 meta；应用关停不写。
 
 边界：
 * 工人 Agent 仍然走 `approval.request`，助手身份不能替它们自动放行工作动作；
@@ -733,10 +752,15 @@ loopback 地址，除非显式设置 `web.allow_remote = true`（CLI 对应
 |---|---|---|
 | GET | `/healthz` | 匿名存活探针（systemd/监控用；只返回 status/transport，不含项目数据） |
 | GET | `/api/health` | 存活（需认证；含版本/uptime/unit 统计） |
-| GET | `/api/state` | 快照：sys/units/projects/agents/approvals/rules/events/chat/stats/config |
+| GET | `/api/state` | 快照：sys/units/projects/agents/approvals/rules/events/chat/chat_threads/chat_active_thread_id/stats/config |
 | GET | `/api/events/stream?since=<seq>` | SSE，事件流 + 心跳 |
-| POST | `/api/chat` | `{text}` → `{message_id}`，回复走 SSE |
-| GET | `/api/chat` | 历史消息 |
+| POST | `/api/chat` | `{text, thread_id?}` → `{message_id, message, thread, active_thread_id}`，回复走 SSE |
+| GET | `/api/chat?thread_id=&limit=` | 指定/当前话题的历史消息 + `busy` / `thread` |
+| POST | `/api/chat/cancel` | `{thread_id?}` 停止当前/指定话题的回复 |
+| GET/POST | `/api/chat/threads` | 话题列表（含归档/忙碌/当前标记）/ 新建 `{title?}`（自动设为当前） |
+| POST | `/api/chat/threads/{id}/activate` | 切换当前话题 |
+| PATCH | `/api/chat/threads/{id}` | `{title?}` 重命名；`{archived?}` 归档/恢复 |
+| DELETE | `/api/chat/threads/{id}` | 删除话题（忙时 409；当前话题自动切换） |
 | GET/POST | `/api/projects` | 列表 / 创建 `{name, goal}` |
 | GET/PATCH | `/api/projects/{id}` | 详情 / 更新（status, brief） |
 | POST | `/api/projects/{id}/archive` | 归档（杀 Agent） |

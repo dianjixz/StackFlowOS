@@ -18,14 +18,16 @@ Two modes coexist:
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import re
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..errors import Conflict, SfoError
+from ..errors import BadRequest, Conflict, NotFound, SfoError
 from ..kernel import Context
 from ..units.control import ONLINE_STATES, PROBLEM_STATES
 from ..util.jsonio import read_json, write_json
@@ -40,6 +42,13 @@ from .operator import (ALIASES, OPERATOR_TOOLS, catalog_text,
                        native_tool_schemas, tool_names)
 
 MAX_HISTORY = 200
+
+#: Migration target for a legacy single-thread ``chat.json`` (and the initial
+#: state dir): one topic that keeps the operator's existing history.
+DEFAULT_THREAD_ID = "th-default"
+DEFAULT_THREAD_TITLE = "历史对话"
+#: Auto-title length for a fresh topic's first user message.
+AUTO_TITLE_CHARS = 28
 
 #: Fallback tool-step budget when no ``operator.max_tool_steps`` is available.
 MAX_CHAT_STEPS = 12
@@ -186,6 +195,103 @@ class ChatMessage:
         return out
 
 
+@dataclass
+class ChatThread:
+    """One conversation topic: independent transcript, summary and usage."""
+    id: str
+    title: str = ""
+    #: True until the first user message supplies a title (or the user renames
+    #: the topic); a legacy topic starts False so history keeps its name.
+    title_auto: bool = False
+    created_at: int = 0
+    updated_at: int = 0
+    archived: bool = False
+    messages: list[ChatMessage] = field(default_factory=list)
+    summary: ChatSummary = field(default_factory=ChatSummary)
+    usage: Usage = field(default_factory=Usage)
+    #: Compaction is per topic; one turn per topic means this is enough.
+    compacting: bool = False
+
+    def to_state(self) -> dict:
+        usage: dict = {}
+        if self.usage.reported and self.usage.total > 0:
+            usage = {"prompt": self.usage.prompt,
+                     "completion": self.usage.completion,
+                     "total": self.usage.total}
+        return {
+            "id": self.id,
+            "title": self.title,
+            "title_auto": bool(self.title_auto),
+            "created_at": int(self.created_at or 0),
+            "updated_at": int(self.updated_at or 0),
+            "archived": bool(self.archived),
+            "messages": [message.to_dict() for message in self.messages],
+            "summary": self.summary.to_dict(),
+            "usage": usage,
+        }
+
+
+@dataclass
+class TurnState:
+    """Per-reply context stored in a ContextVar (safe across concurrent topics)."""
+    thread_id: str
+    steps: list[dict] = field(default_factory=list)
+
+
+_TURN_STATE: contextvars.ContextVar[TurnState | None] = contextvars.ContextVar(
+    "sfo_chat_turn", default=None)
+
+
+def _thread_id() -> str:
+    return "th-" + uuid.uuid4().hex[:10]
+
+
+def _clean_title(value: Any, limit: int = 80) -> str:
+    text = " ".join(str(value or "").split())
+    if not text:
+        return ""
+    return _clip(text, limit)
+
+
+def _parse_messages(raw_messages: Any) -> list[ChatMessage]:
+    out: list[ChatMessage] = []
+    for raw in (raw_messages or [])[-MAX_HISTORY:]:
+        if not isinstance(raw, dict):
+            continue
+        try:
+            out.append(ChatMessage(
+                id=str(raw.get("id") or _mid()),
+                role=str(raw.get("role") or "assistant"),
+                text=str(raw.get("text") or ""),
+                ts=int(raw.get("ts") or _now_ms()),
+                agent_id=raw.get("agent_id"),
+                meta=raw.get("meta") if isinstance(raw.get("meta"), dict) else {},
+            ))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _thread_from_state(raw: Any) -> ChatThread | None:
+    if not isinstance(raw, dict):
+        return None
+    raw_id = str(raw.get("id") or "").strip()
+    if not raw_id:
+        return None
+    thread = ChatThread(
+        id=raw_id,
+        title=_clean_title(raw.get("title")),
+        title_auto=bool(raw.get("title_auto", False)),
+        created_at=int(raw.get("created_at") or _now_ms()),
+        updated_at=int(raw.get("updated_at") or _now_ms()),
+        archived=bool(raw.get("archived", False)),
+        messages=_parse_messages(raw.get("messages")),
+        summary=ChatSummary.from_dict(raw.get("summary")),
+        usage=Usage.from_dict(raw.get("usage")),
+    )
+    return thread
+
+
 class ChatService:
     def __init__(self, ctx: Context, eventlog, *, app, provider,
                  state_path: Path, logger=None) -> None:
@@ -195,19 +301,13 @@ class ChatService:
         self.provider = provider
         self.state_path = Path(state_path)
         self.log = logger or get_logger("chat")
-        self._messages: list[ChatMessage] = []
-        #: Rolling summary of the turns that no longer fit in the prompt tail.
-        self._summary = ChatSummary()
-        self._compacting = False
-        self._tasks: set[asyncio.Task] = set()
+        #: All conversation topics, keyed by id; ``_active_thread_id`` is the
+        #: one the operator is looking at (persisted across restarts).
+        self._threads: dict[str, ChatThread] = {}
+        self._active_thread_id: str = ""
+        #: One in-flight reply per topic; different topics can reply at once.
+        self._tasks: dict[str, asyncio.Task] = {}
         self._closed = False
-        #: Tool steps of the turn in flight; persisted on the reply's ``meta``
-        #: so the transcript keeps the audit trail after a refresh.
-        self._turn_steps: list[dict] = []
-        #: Usage from the most recent provider response in this assistant.
-        #: Provider-reported counts are exposed; estimator-filled values remain
-        #: available to budgets but are reported as unavailable in the UI.
-        self._last_usage = Usage()
         # Share usage/cost/context accounting with every provider instance;
         # app.update_config swaps providers but keeps the same runtime.
         try:
@@ -224,58 +324,269 @@ class ChatService:
 
     # -- lifecycle --------------------------------------------------------
     async def start(self) -> None:
-        data = read_json(self.state_path, default={"messages": []}) or {}
-        self._summary = ChatSummary.from_state(data)
-        for raw in (data.get("messages") or [])[-MAX_HISTORY:]:
-            try:
-                self._messages.append(ChatMessage(
-                    id=str(raw.get("id") or _mid()),
-                    role=str(raw.get("role") or "assistant"),
-                    text=str(raw.get("text") or ""),
-                    ts=int(raw.get("ts") or _now_ms()),
-                    agent_id=raw.get("agent_id"),
-                    meta=raw.get("meta") or {},
-                ))
-            except (TypeError, ValueError):
-                continue
-        if not self._messages:
+        data = read_json(self.state_path, default=None)
+        self._threads = {}
+        self._active_thread_id = ""
+        raw_threads = data.get("threads") if isinstance(data, dict) else None
+        if isinstance(raw_threads, list) and raw_threads:
+            for raw in raw_threads:
+                thread = _thread_from_state(raw)
+                if thread is not None and thread.id not in self._threads:
+                    self._threads[thread.id] = thread
+            active = str(data.get("active_thread_id") or "") if isinstance(data, dict) else ""
+            if active in self._threads:
+                self._active_thread_id = active
+        if not self._threads:
+            # A legacy v1 file ({messages, summary}) or a fresh state dir
+            # migrates into one topic.  Its title is fixed so the next message
+            # cannot rename years of history.
+            thread = ChatThread(
+                id=DEFAULT_THREAD_ID, title=DEFAULT_THREAD_TITLE,
+                title_auto=False, created_at=_now_ms(), updated_at=_now_ms(),
+            )
+            if isinstance(data, dict):
+                thread.summary = ChatSummary.from_state(data)
+                thread.messages = _parse_messages(data.get("messages"))
+            self._threads[thread.id] = thread
+            self._active_thread_id = thread.id
+        if not self._active_thread_id or self._active_thread_id not in self._threads:
+            self._active_thread_id = self._pick_active_thread()
+        if not self._active_thread_id:
+            thread = self._new_empty_thread()
+            self._threads[thread.id] = thread
+            self._active_thread_id = thread.id
+        active = self._active_thread()
+        # A fresh state dir keeps the old welcome message.  A topic the user
+        # deliberately created (or the fresh one replacing the last deleted
+        # topic) stays empty and shows the empty state instead.
+        if (len(self._threads) == 1 and active.id == DEFAULT_THREAD_ID
+                and not active.messages):
             await self._append(ChatMessage(
                 id=_mid(), role="assistant", ts=_now_ms(),
                 text="我是 StackFlowOS 的系统助手。可以让我创建项目、查看进度、"
                      "处理审批，或者直接问「现在在跑什么」。",
                 agent_id="agent-assistant",
-            ))
-        self.log.info("chat ready with %d messages", len(self._messages))
+            ), active)
+        self._save()
+        self.log.info("chat ready with %d topics, %d messages in active topic",
+                      len(self._threads), len(active.messages))
 
     async def stop(self) -> None:
         self._closed = True
-        for task in list(self._tasks):
+        for task in list(self._tasks.values()):
             task.cancel()
         if self._tasks:
-            await asyncio.gather(*self._tasks, return_exceptions=True)
+            await asyncio.gather(*self._tasks.values(), return_exceptions=True)
         self._save()
 
     # -- public API -------------------------------------------------------
-    def history(self, limit: int = 100) -> list[dict]:
-        return [m.to_dict() for m in self._messages[-limit:]]
+    @property
+    def _messages(self) -> list[ChatMessage]:
+        """Active topic's transcript (kept for older callers and tests)."""
+        return self._active_thread().messages
 
-    def context_usage(self) -> dict:
+    @_messages.setter
+    def _messages(self, value: list[ChatMessage]) -> None:
+        self._active_thread().messages = list(value)
+
+    @property
+    def _summary(self) -> ChatSummary:
+        return self._active_thread().summary
+
+    @_summary.setter
+    def _summary(self, value: ChatSummary) -> None:
+        self._active_thread().summary = value
+
+    @property
+    def _last_usage(self) -> Usage:
+        return self._active_thread().usage
+
+    @property
+    def active_thread_id(self) -> str:
+        return self._active_thread_id
+
+    def _active_thread(self) -> ChatThread:
+        thread = self._threads.get(self._active_thread_id)
+        if thread is None:
+            raise NotFound("no active conversation topic")
+        return thread
+
+    def _current_thread(self) -> ChatThread:
+        """The topic whose turn is running in this task, else the active one."""
+        turn = _TURN_STATE.get()
+        if turn is not None:
+            thread = self._threads.get(turn.thread_id)
+            if thread is not None:
+                return thread
+        return self._active_thread()
+
+    def _new_empty_thread(self, *, title: str = "") -> ChatThread:
+        now = _now_ms()
+        clean = _clean_title(title)
+        return ChatThread(
+            id=_thread_id(), title=clean, title_auto=not bool(clean),
+            created_at=now, updated_at=now,
+        )
+
+    def _resolve_thread(self, thread_id: Any = None) -> ChatThread:
+        key = str(thread_id).strip() if thread_id not in (None, "") else ""
+        if not key:
+            return self._active_thread()
+        thread = self._threads.get(key)
+        if thread is None:
+            raise NotFound(f"unknown conversation topic: {key}")
+        return thread
+
+    def _pick_active_thread(self, *, exclude: set[str] | None = None) -> str:
+        skip = exclude or set()
+        candidates = [thread for thread in self._threads.values()
+                      if thread.id not in skip]
+        if not candidates:
+            return ""
+        candidates.sort(key=lambda thread: (
+            1 if thread.archived else 0,
+            -int(thread.updated_at or 0),
+            thread.id,
+        ))
+        return candidates[0].id
+
+    def _choose_active_after(self, gone_id: str) -> None:
+        candidate = self._pick_active_thread(exclude={gone_id})
+        if candidate:
+            self._active_thread_id = candidate
+            return
+        fresh = self._new_empty_thread()
+        self._threads[fresh.id] = fresh
+        self._active_thread_id = fresh.id
+
+    def _thread_busy(self, thread_id: str) -> bool:
+        task = self._tasks.get(thread_id)
+        return task is not None and not task.done()
+
+    def _task_done(self, thread_id: str, task: asyncio.Task) -> None:
+        if self._tasks.get(thread_id) is task:
+            self._tasks.pop(thread_id, None)
+        self._emit_threads()
+
+    def _emit_threads(self) -> None:
+        try:
+            self.eventlog.append("chat.threads", self.threads_state(),
+                                 source="sys")
+        except Exception:  # noqa: BLE001 - metadata event must never break chat
+            self.log.debug("chat threads event failed", exc_info=True)
+
+    # -- topics ------------------------------------------------------------
+    def thread_card(self, thread_id: Any = None) -> dict:
+        thread = self._resolve_thread(thread_id)
+        last = thread.messages[-1].to_dict() if thread.messages else None
+        return {
+            "id": thread.id,
+            "title": thread.title,
+            "title_auto": bool(thread.title_auto),
+            "created_at": int(thread.created_at or 0),
+            "updated_at": int(thread.updated_at or 0),
+            "archived": bool(thread.archived),
+            "message_count": len(thread.messages),
+            "user_turns": sum(1 for message in thread.messages
+                              if message.role == "user"),
+            "last_message": _clip(str((last or {}).get("text") or ""), 80),
+            "busy": self._thread_busy(thread.id),
+            "active": thread.id == self._active_thread_id,
+        }
+
+    def thread_cards(self) -> list[dict]:
+        threads = sorted(
+            self._threads.values(),
+            key=lambda thread: (
+                1 if thread.archived else 0,
+                -int(thread.updated_at or 0),
+                thread.id,
+            ),
+        )
+        return [self.thread_card(thread.id) for thread in threads]
+
+    def threads_state(self) -> dict:
+        return {
+            "threads": self.thread_cards(),
+            "active_thread_id": self._active_thread_id,
+        }
+
+    def create_thread(self, title: str | None = None,
+                      *, activate: bool = True) -> ChatThread:
+        thread = self._new_empty_thread(title=title or "")
+        self._threads[thread.id] = thread
+        if activate:
+            self._active_thread_id = thread.id
+        self._save()
+        self._emit_threads()
+        return thread
+
+    def activate_thread(self, thread_id: str) -> ChatThread:
+        thread = self._resolve_thread(thread_id)
+        if self._active_thread_id != thread.id:
+            self._active_thread_id = thread.id
+            self._save()
+            self._emit_threads()
+        return thread
+
+    def rename_thread(self, thread_id: str, title: Any) -> ChatThread:
+        thread = self._resolve_thread(thread_id)
+        clean = _clean_title(title)
+        if not clean:
+            raise BadRequest("topic title required")
+        thread.title = clean
+        thread.title_auto = False
+        self._save()
+        self._emit_threads()
+        return thread
+
+    def set_thread_archived(self, thread_id: str,
+                            archived: bool = True) -> ChatThread:
+        thread = self._resolve_thread(thread_id)
+        wanted = bool(archived)
+        if thread.archived == wanted:
+            return thread
+        thread.archived = wanted
+        if wanted and self._active_thread_id == thread.id:
+            self._choose_active_after(thread.id)
+        self._save()
+        self._emit_threads()
+        return thread
+
+    def delete_thread(self, thread_id: str) -> ChatThread:
+        thread = self._resolve_thread(thread_id)
+        if self._thread_busy(thread.id):
+            raise Conflict("该话题正在回复中，请先停止本轮再删除。")
+        was_active = self._active_thread_id == thread.id
+        self._threads.pop(thread.id, None)
+        if was_active or not self._threads:
+            self._choose_active_after(thread.id)
+        self._save()
+        self._emit_threads()
+        return thread
+
+    def history(self, limit: int = 100, thread_id: Any = None) -> list[dict]:
+        thread = self._resolve_thread(thread_id)
+        return [m.to_dict() for m in thread.messages[-limit:]]
+
+    def context_usage(self, thread_id: Any = None) -> dict:
         """Provider-measured context state for ``/api/state`` and the UI."""
+        thread = self._resolve_thread(thread_id)
         llm_cfg = getattr(getattr(self.app, "config", None), "llm", None)
         try:
             limit = int(getattr(llm_cfg, "max_context_tokens", 0) or 0)
         except (TypeError, ValueError):
             limit = 0
-        usage = self._last_usage
+        usage = thread.usage
         measured = bool(usage.reported and usage.total > 0)
-        summary = self._summary
+        summary = thread.summary
         return {
             "context_used": usage.total if measured else None,
             "summary_folded": int(getattr(summary, "folded", 0) or 0),
             "summary_chars": len(getattr(summary, "text", "") or ""),
             "summary_ts": int(getattr(summary, "ts", 0) or 0),
             "context_limit": limit or None,
-            "turn": sum(1 for message in self._messages
+            "turn": sum(1 for message in thread.messages
                         if message.role == "user"),
             "prompt_tokens": usage.prompt if measured else None,
             "completion_tokens": usage.completion if measured else None,
@@ -287,54 +598,67 @@ class ChatService:
     def _observe_usage(self, result: Any) -> None:
         usage = getattr(result, "usage", None)
         if isinstance(usage, Usage):
-            self._last_usage = usage
+            turn = _TURN_STATE.get()
+            thread = (self._threads.get(turn.thread_id) if turn is not None
+                      else self._current_thread())
+            if thread is not None:
+                thread.usage = usage
 
-    async def send_user(self, text: str, *, from_: str = "human:operator") -> dict:
+    async def send_user(self, text: str, *, from_: str = "human:operator",
+                        thread_id: Any = None) -> dict:
+        thread = self._resolve_thread(thread_id)
         text = (text or "").strip()
         if not text:
             raise SfoError("empty message", code="BAD_REQUEST")
         if len(text) > 8000:
             text = text[:8000]
-        if self.busy():
-            # One turn at a time, like the Agent conversation: a second send
-            # used to start a second reply task whose deltas interleaved with
-            # the first on screen (and raced over the same tools).  The UI also
-            # offers a stop button; a second tab gets a clear 409 here.
-            raise Conflict("系统助手正在回复上一条消息；请等待或先停止本轮。")
+        if thread.archived:
+            raise Conflict("该话题已归档；恢复后再发送。")
+        if self._thread_busy(thread.id):
+            # One turn at a time per topic.  Other topics may reply in
+            # parallel; a second send into the same topic gets a clear 409.
+            raise Conflict("系统助手正在回复该话题的上一条消息；请等待或先停止本轮。")
         msg = ChatMessage(id=_mid(), role="user", text=text, ts=_now_ms(),
                           meta={"from": from_})
-        await self._append(msg)
-        task = asyncio.create_task(self._reply(msg))
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        await self._append(msg, thread)
+        task = asyncio.create_task(self._reply(msg, thread.id),
+                                   name=f"chat-reply-{thread.id}")
+        self._tasks[thread.id] = task
+        task.add_done_callback(
+            lambda done, tid=thread.id: self._task_done(tid, done))
+        self._emit_threads()
         return msg.to_dict()
 
-    def busy(self) -> bool:
-        """True while a reply turn is in flight."""
-        return any(not task.done() for task in self._tasks)
+    def busy(self, thread_id: Any = None) -> bool:
+        """True while a reply turn is in flight (one topic, or any)."""
+        if thread_id not in (None, ""):
+            return self._thread_busy(str(thread_id))
+        return any(not task.done() for task in self._tasks.values())
 
-    async def cancel(self) -> bool:
-        """Stop the running reply (if any).  Returns True when one was cancelled.
+    async def cancel(self, thread_id: Any = None) -> bool:
+        """Stop the active topic's reply (or the given topic).  True if cancelled.
 
         ``_reply`` persists the partial answer (or a short stopped note) as an
         assistant message before re-raising, so the transcript never ends on a
         dangling user turn and the UI's stop button clears the stream.
         """
-        tasks = [task for task in list(self._tasks) if not task.done()]
-        if not tasks:
+        key = (str(thread_id).strip() if thread_id not in (None, "")
+               else self._active_thread_id)
+        task = self._tasks.get(key)
+        if task is None or task.done():
             return False
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         return True
 
     # -- reply pipeline ---------------------------------------------------
-    async def _reply(self, user_msg: ChatMessage) -> None:
-        if self._closed:
+    async def _reply(self, user_msg: ChatMessage, thread_id: str) -> None:
+        thread = self._threads.get(thread_id)
+        if self._closed or thread is None:
             return
-        self._turn_steps = []
+        turn = TurnState(thread_id=thread_id)
+        token = _TURN_STATE.set(turn)
         reply_id = _mid()
-        await self._emit_delta(reply_id, "", role="assistant", typing=True)
         streamed: list[str] = []
         thinking: list[str] = []
         persisted = False
@@ -350,74 +674,84 @@ class ChatService:
                 # The model's thinking is a side channel: it renders collapsed
                 # and must never be counted as (or streamed as) the answer.
                 thinking.append(chunk)
-                await self._emit_delta(reply_id, chunk, role="reasoning")
+                await self._emit_delta(reply_id, chunk, role="reasoning",
+                                       thread_id=thread_id)
                 return
             if kind != "text":
                 return
             streamed.append(chunk)
-            await self._emit_delta(reply_id, chunk, role="assistant")
+            await self._emit_delta(reply_id, chunk, role="assistant",
+                                   thread_id=thread_id)
 
         try:
-            await self._maybe_compact()
+            await self._emit_delta(reply_id, "", role="assistant",
+                                   typing=True, thread_id=thread_id)
             try:
-                answer = await self._compose(user_msg.text, on_delta=on_delta)
-            except SfoError as exc:
-                answer = f"这个操作没做成：{exc.message}"
-            except Exception as exc:  # never let the chat die
-                self.log.exception("assistant reply failed")
-                answer = f"我这边出了点问题：{exc}"
-            if not answer:
-                answer = "我在。"
-            streamed_text = "".join(streamed)
-            if streamed_text and answer.startswith(streamed_text):
-                remaining = answer[len(streamed_text):]
-                if remaining:
-                    await self._stream(remaining, reply_id)
-            elif streamed_text and streamed_text.endswith(answer):
-                # A tool step streamed its preamble before the final answer: the
-                # bubble already ends with ``answer``, replaying it would double
-                # it.  (Persist anyway — returning here used to drop the reply
-                # from the transcript, so a refresh made it look "lost".)
-                pass
-            else:
-                await self._stream(answer, reply_id)
-            meta: dict = {}
-            if self._turn_steps:
-                meta["tools"] = list(self._turn_steps)
-            reasoning_text = "".join(thinking).strip()
-            if reasoning_text:
-                # Keep it with the message so a refresh still shows what the
-                # model thought (collapsed, secondary style) instead of losing
-                # it.
-                meta["reasoning"] = _clip(reasoning_text, 8000)
-            await self._append(ChatMessage(
-                id=reply_id, role="assistant", text=answer, ts=_now_ms(),
-                agent_id="agent-assistant", meta=meta,
-            ))
-            persisted = True
-        except asyncio.CancelledError:
-            # The operator pressed Stop (or closed the console).  During app
-            # shutdown ``_closed`` is set and the history must not change; a
-            # user cancel keeps the partial answer and closes the turn with a
-            # visible note so a refresh does not look like a lost reply.
-            if not self._closed and not persisted:
-                partial = "".join(streamed).rstrip()
-                note = (f"{partial}\n\n（已停止本轮回复）" if partial
-                        else "（已停止本轮回复）")
+                await self._maybe_compact(thread)
+                try:
+                    answer = await self._compose(user_msg.text, on_delta=on_delta)
+                except SfoError as exc:
+                    answer = f"这个操作没做成：{exc.message}"
+                except Exception as exc:  # never let the chat die
+                    self.log.exception("assistant reply failed")
+                    answer = f"我这边出了点问题：{exc}"
+                if not answer:
+                    answer = "我在。"
+                streamed_text = "".join(streamed)
+                if streamed_text and answer.startswith(streamed_text):
+                    remaining = answer[len(streamed_text):]
+                    if remaining:
+                        await self._stream(remaining, reply_id)
+                elif streamed_text and streamed_text.endswith(answer):
+                    # A tool step streamed its preamble before the final answer:
+                    # the bubble already ends with ``answer``, replaying it would
+                    # double it.  (Persist anyway — returning here used to drop
+                    # the reply from the transcript, so a refresh made it look
+                    # "lost".)
+                    pass
+                else:
+                    await self._stream(answer, reply_id)
                 meta: dict = {}
-                if self._turn_steps:
-                    meta["tools"] = list(self._turn_steps)
+                if turn.steps:
+                    meta["tools"] = list(turn.steps)
                 reasoning_text = "".join(thinking).strip()
                 if reasoning_text:
+                    # Keep it with the message so a refresh still shows what the
+                    # model thought (collapsed, secondary style) instead of
+                    # losing it.
                     meta["reasoning"] = _clip(reasoning_text, 8000)
-                try:
-                    await self._append(ChatMessage(
-                        id=reply_id, role="assistant", text=note, ts=_now_ms(),
-                        agent_id="agent-assistant", meta=meta,
-                    ))
-                except Exception:
-                    self.log.exception("could not persist stopped reply")
-            raise
+                await self._append(ChatMessage(
+                    id=reply_id, role="assistant", text=answer, ts=_now_ms(),
+                    agent_id="agent-assistant", meta=meta,
+                ), thread)
+                persisted = True
+            except asyncio.CancelledError:
+                # The operator pressed Stop (or closed the console).  During
+                # app shutdown ``_closed`` is set and the history must not
+                # change; a user cancel keeps the partial answer and closes the
+                # turn with a visible note so a refresh does not look like a
+                # lost reply.
+                if not self._closed and not persisted:
+                    partial = "".join(streamed).rstrip()
+                    note = (f"{partial}\n\n（已停止本轮回复）" if partial
+                            else "（已停止本轮回复）")
+                    meta: dict = {}
+                    if turn.steps:
+                        meta["tools"] = list(turn.steps)
+                    reasoning_text = "".join(thinking).strip()
+                    if reasoning_text:
+                        meta["reasoning"] = _clip(reasoning_text, 8000)
+                    try:
+                        await self._append(ChatMessage(
+                            id=reply_id, role="assistant", text=note,
+                            ts=_now_ms(), agent_id="agent-assistant",
+                            meta=meta,
+                        ), thread)
+                    except Exception:
+                        self.log.exception("could not persist stopped reply")
+                raise
+        finally:
+            _TURN_STATE.reset(token)
 
     async def _stream(self, text: str, message_id: str) -> None:
         # Chunked deltas give the UI a streaming feel without requiring the
@@ -430,31 +764,58 @@ class ChatService:
             await asyncio.sleep(0.012)
 
     async def _emit_delta(self, message_id: str, delta: str, *, role: str,
-                          typing: bool = False) -> None:
+                          typing: bool = False,
+                          thread_id: str | None = None) -> None:
+        if thread_id is None:
+            turn = _TURN_STATE.get()
+            thread_id = (turn.thread_id if turn is not None
+                         else self._active_thread_id)
         try:
             self.eventlog.append(
                 "chat.delta",
                 {"message_id": message_id, "delta": delta, "role": role,
-                 "typing": typing},
+                 "typing": typing, "thread_id": thread_id},
                 source="sys",
             )
         except Exception:
             self.log.debug("delta emit failed", exc_info=True)
 
-    async def _append(self, msg: ChatMessage) -> None:
-        self._messages.append(msg)
-        if len(self._messages) > MAX_HISTORY:
-            self._messages = self._messages[-MAX_HISTORY:]
+    async def _append(self, msg: ChatMessage,
+                      thread: ChatThread | None = None) -> None:
+        thread = thread or self._active_thread()
+        thread.messages.append(msg)
+        if len(thread.messages) > MAX_HISTORY:
+            thread.messages = thread.messages[-MAX_HISTORY:]
+        thread.updated_at = max(
+            int(thread.updated_at or 0), int(msg.ts or 0), _now_ms())
+        if msg.role == "user" and thread.title_auto and not thread.title:
+            title = _clip(" ".join(str(msg.text or "").split()), AUTO_TITLE_CHARS)
+            if title:
+                thread.title = title
+            thread.title_auto = False
         self._save()
         try:
-            self.eventlog.append("chat.message", msg.to_dict(), source=msg.role)
+            self.eventlog.append("chat.message",
+                                 {**msg.to_dict(), "thread_id": thread.id},
+                                 source=msg.role)
         except Exception:
             self.log.debug("chat event append failed", exc_info=True)
+        self._emit_threads()
 
     def _save(self) -> None:
         try:
-            write_json(self.state_path, chat_context.state_payload(
-                [m.to_dict() for m in self._messages], self._summary))
+            active = self._active_thread()
+            payload = {
+                "version": 2,
+                "active_thread_id": active.id,
+                # Legacy top-level fields mirror the active topic so existing
+                # readers (and pre-topic tools) keep working.
+                "messages": [m.to_dict() for m in active.messages],
+                "summary": active.summary.to_dict(),
+                "threads": [thread.to_state()
+                            for thread in self._threads.values()],
+            }
+            write_json(self.state_path, payload)
         except Exception:
             self.log.exception("could not persist chat history")
 
@@ -939,12 +1300,15 @@ class ChatService:
                 "想要更自由的理解与规划，先在设置里配置 OpenAI 兼容端点。")
 
     # -- rolling summary memory -------------------------------------------
-    def _rows(self) -> list[dict]:
-        return [message.to_dict() for message in self._messages]
+    def _rows(self, thread: ChatThread | None = None) -> list[dict]:
+        target = thread or self._current_thread()
+        return [message.to_dict() for message in target.messages]
 
-    def memory_state(self) -> dict:
-        rows = self._rows()
-        summary = self._summary
+    def memory_state(self, thread_id: Any = None) -> dict:
+        thread = (self._current_thread() if thread_id in (None, "")
+                  else self._resolve_thread(thread_id))
+        rows = self._rows(thread)
+        summary = thread.summary
         return {
             "summary_chars": len(summary.text or ""),
             "summary_folded": int(summary.folded or 0),
@@ -954,22 +1318,23 @@ class ChatService:
             "tail_tokens": chat_context.TAIL_TOKENS,
         }
 
-    async def _maybe_compact(self) -> None:
+    async def _maybe_compact(self, thread: ChatThread | None = None) -> None:
         # Fold the oldest turns into a model-written summary once the live tail
         # crosses the threshold.  The transcript itself is never rewritten; only
         # what the next request sends changes.
-        if self._compacting:
+        thread = thread or self._current_thread()
+        if thread.compacting:
             return
         provider = self.provider
         if provider is None or getattr(provider, "name", "") == "mock":
             return
-        rows = self._rows()
-        if not chat_context.needs_compaction(rows, self._summary):
+        rows = self._rows(thread)
+        if not chat_context.needs_compaction(rows, thread.summary):
             return
-        fold = chat_context.foldable(rows, self._summary)
+        fold = chat_context.foldable(rows, thread.summary)
         if not fold:
             return
-        self._compacting = True
+        thread.compacting = True
         try:
             request = chat_context.summarize_request(
                 chat_context.fold_payload(fold))
@@ -977,36 +1342,39 @@ class ChatService:
             text = (getattr(result, "text", "") or "").strip()
             if not text:
                 return
-            promoted = chat_context.promote(rows, self._summary, text)
-            if promoted is self._summary:
+            promoted = chat_context.promote(rows, thread.summary, text)
+            if promoted is thread.summary:
                 return
-            self._summary = promoted
+            thread.summary = promoted
             self._save()
             self.log.info(
-                "chat context compacted %d messages into %d chars",
-                promoted.folded, len(promoted.text))
+                "chat context compacted %d messages into %d chars (topic %s)",
+                promoted.folded, len(promoted.text), thread.id)
             try:
                 self.eventlog.append(
                     "chat.compacted",
                     {"folded": promoted.folded,
                      "summary_chars": len(promoted.text),
-                     "up_to": promoted.up_to},
+                     "up_to": promoted.up_to,
+                     "thread_id": thread.id},
                     source="sys")
             except Exception:
                 self.log.debug("compaction event failed", exc_info=True)
         except Exception:  # noqa: BLE001 - compaction is an optimisation
             self.log.warning("chat context compaction failed", exc_info=True)
         finally:
-            self._compacting = False
+            thread.compacting = False
 
     def _prompt_history(self, *, tail_tokens: int = chat_context.TAIL_TOKENS,
                         per_message_chars: int = chat_context.PER_MESSAGE_CHARS,
+                        thread: ChatThread | None = None,
                         ) -> list[dict]:
         # Summary plus the newest turns that fit the tail budget.  The previous
         # window (newest 16 messages, 1800 chars each) silently dropped whatever
         # a long session had already established, and told the model nothing.
+        target = thread or self._current_thread()
         return chat_context.prompt_messages(
-            self._rows(), self._summary, tail_tokens=tail_tokens,
+            self._rows(target), target.summary, tail_tokens=tail_tokens,
             per_message_chars=per_message_chars)
 
     def _chat_context(self, snap: dict) -> dict:
@@ -1473,17 +1841,21 @@ class ChatService:
 
     async def _emit_step(self, step: int, tool: str, args: dict, ok: bool,
                          summary: str) -> None:
-        self._turn_steps.append({
-            "step": step, "tool": tool, "name": tool,
-            "args": dict(args or {}),
-            "state": "done" if ok else "error",
-            "summary": _clip(str(summary or ""), 200),
-        })
+        turn = _TURN_STATE.get()
+        if turn is not None:
+            turn.steps.append({
+                "step": step, "tool": tool, "name": tool,
+                "args": dict(args or {}),
+                "state": "done" if ok else "error",
+                "summary": _clip(str(summary or ""), 200),
+            })
         try:
             self.eventlog.append("chat.step", {
                 "step": step, "tool": tool, "ok": ok,
                 "args": _short_args(args),
                 "summary": _clip(str(summary or ""), 200),
+                "thread_id": (turn.thread_id if turn is not None
+                              else self._active_thread_id),
             }, source="sys")
         except Exception:  # noqa: BLE001 - telemetry must not break the loop
             self.log.debug("chat step emit failed", exc_info=True)

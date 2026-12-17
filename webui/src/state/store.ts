@@ -29,6 +29,21 @@ export interface ChatMessage {
   meta?: { tools?: ToolCall[]; [key: string]: unknown };
 }
 
+/** A conversation topic in the main chat (not an Agent thread). */
+export interface ChatThread {
+  id: string;
+  title: string;
+  title_auto?: boolean;
+  created_at: number;
+  updated_at: number;
+  archived: boolean;
+  message_count: number;
+  user_turns?: number;
+  last_message?: string;
+  busy: boolean;
+  active: boolean;
+}
+
 export interface ToolCall {
   id?: string;
   /** Astryx-style name, or the backend's `tool` field. */
@@ -227,6 +242,9 @@ export interface SfoState {
   rules: Rule[];
   events: SfoEvent[];
   chat: ChatMessage[];
+  /** Every main-chat topic (active/archived), newest first per group. */
+  chatThreads: ChatThread[];
+  chatActiveThreadId: string | null;
   context: ContextState | null;
   config: SfoConfig | null;
   stats: Record<string, any>;
@@ -259,6 +277,8 @@ const initialState: SfoState = {
   rules: [],
   events: [],
   chat: [],
+  chatThreads: [],
+  chatActiveThreadId: null,
   context: null,
   config: null,
   stats: {},
@@ -357,6 +377,17 @@ export function mergeChat(incoming: ChatMessage[] = [], existing: ChatMessage[] 
 /** Replace local state with a fresh `/api/state` snapshot. */
 export function applySnapshot(data: Record<string, any>): void {
   if (!data || typeof data !== 'object') return;
+  const nextThreads: ChatThread[] = Array.isArray(data.chat_threads)
+    ? data.chat_threads as ChatThread[]
+    : state.chatThreads;
+  const rawActive = typeof data.chat_active_thread_id === 'string'
+    && data.chat_active_thread_id ? data.chat_active_thread_id : null;
+  const nextActive = rawActive || state.chatActiveThreadId;
+  // Switching topics must REPLACE the transcript: merging the new topic's
+  // messages over the old one would show two conversations at once.
+  const switched = Boolean(state.loaded && state.chatActiveThreadId
+    && nextActive && nextActive !== state.chatActiveThreadId);
+  if (switched) discardPendingDeltas();
   const events = dedupeEvents([
     ...(Array.isArray(data.events) ? data.events : []),
     ...state.events,
@@ -376,7 +407,16 @@ export function applySnapshot(data: Record<string, any>): void {
     rules: Array.isArray(data.rules) ? data.rules : [],
     config: data.config || state.config,
     stats: data.stats || {},
-    chat: mergeChat(Array.isArray(data.chat) ? data.chat : [], state.chat),
+    chat: switched
+      ? (Array.isArray(data.chat) ? data.chat as ChatMessage[] : [])
+      : mergeChat(Array.isArray(data.chat) ? data.chat : [], state.chat),
+    chatThreads: nextThreads,
+    chatActiveThreadId: nextActive,
+    ...(switched ? {
+      stream: { active: false, text: '', reasoning: '', startedAt: 0, messageId: null },
+      typing: false,
+      chatSteps: [],
+    } : {}),
     context: data.context && typeof data.context === 'object'
       ? data.context as ContextState
       : state.context,
@@ -458,17 +498,23 @@ export function removeChatMessage(id: string): void {
 }
 
 export function resetStream(): void {
+  discardPendingDeltas();
+  setState({
+    stream: { active: false, text: '', reasoning: '', startedAt: 0, messageId: null },
+    typing: false,
+    chatSteps: [],
+  });
+}
+
+function discardPendingDeltas(): void {
   if (deltaTimer !== null) {
     window.clearTimeout(deltaTimer);
     deltaTimer = null;
   }
   deltaPending = '';
   reasoningPending = '';
-  setState({
-    stream: { active: false, text: '', reasoning: '', startedAt: 0, messageId: null },
-    typing: false,
-    chatSteps: [],
-  });
+  deltaMessageId = null;
+  deltaStartedAt = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -535,10 +581,15 @@ export function applyEvent(event: SfoEvent): void {
   const type = String(event.type || '');
   const data = event.data || {};
   const [head] = type.split('.');
+  const eventThread = typeof data.thread_id === 'string' ? data.thread_id : '';
+  // Events without a topic id are legacy/local and belong to the active topic;
+  // an event for a background topic must never leak into the visible stream.
+  const forActive = !eventThread || !state.chatActiveThreadId
+    || eventThread === state.chatActiveThreadId;
 
   if (type === 'chat.message') {
     const message = data as ChatMessage;
-    if (message && message.id) {
+    if (forActive && message && message.id) {
       const added = appendChat(message);
       if (message.role === 'assistant') {
         resetStream();
@@ -551,6 +602,10 @@ export function applyEvent(event: SfoEvent): void {
   }
 
   if (type === 'chat.delta') {
+    if (!forActive) {
+      setState({ lastSeq: seq || state.lastSeq });
+      return;
+    }
     if (data.typing) {
       // Main-chat token deltas are ephemeral: the transcript reads the stream
       // slice, and the event ticker/audit screens filter them out.  Appending
@@ -578,7 +633,9 @@ export function applyEvent(event: SfoEvent): void {
       summary: String(data.summary || ''),
     };
     setState({
-      chatSteps: [...state.chatSteps, step].slice(-MAX_CHAT_STEPS),
+      ...(forActive
+        ? { chatSteps: [...state.chatSteps, step].slice(-MAX_CHAT_STEPS) }
+        : {}),
       events: dedupeEvents([...state.events, event]),
       lastSeq: seq || state.lastSeq,
     });
@@ -587,9 +644,35 @@ export function applyEvent(event: SfoEvent): void {
 
   if (type === 'chat.typing') {
     setState({
-      typing: Boolean(data.typing ?? true),
+      ...(forActive ? { typing: Boolean(data.typing ?? true) } : {}),
       lastSeq: seq || state.lastSeq,
     });
+    return;
+  }
+
+  if (type === 'chat.threads') {
+    const threads = Array.isArray(data.threads)
+      ? data.threads as ChatThread[] : state.chatThreads;
+    const nextActive = typeof data.active_thread_id === 'string'
+      && data.active_thread_id ? data.active_thread_id : state.chatActiveThreadId;
+    const switched = Boolean(state.chatActiveThreadId && nextActive
+      && nextActive !== state.chatActiveThreadId);
+    if (switched) discardPendingDeltas();
+    setState({
+      chatThreads: threads,
+      chatActiveThreadId: nextActive,
+      lastSeq: seq || state.lastSeq,
+      // Another tab switched topics: drop the old transcript at once, then
+      // fetch the new topic's messages instead of showing them under the new
+      // title for a frame.
+      ...(switched ? {
+        chat: [],
+        stream: { active: false, text: '', reasoning: '', startedAt: 0, messageId: null },
+        typing: false,
+        chatSteps: [],
+      } : {}),
+    });
+    if (switched) scheduleRefresh(0);
     return;
   }
 

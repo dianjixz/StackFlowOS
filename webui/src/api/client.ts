@@ -130,9 +130,22 @@ export const api = {
     request('/api/console' + qs({ types: types.join(','), project_id: projectId, limit })),
 
   /* ---- chat ---- */
-  getChat: (limit = 100) => request('/api/chat' + qs({ limit })),
-  sendChat: (text: string) => request('/api/chat', { method: 'POST', body: { text } }),
-  cancelChat: () => request('/api/chat/cancel', { method: 'POST', body: {} }),
+  getChat: (limit = 100, threadId?: string) =>
+    request('/api/chat' + qs({ limit, thread_id: threadId || '' })),
+  sendChat: (text: string, threadId?: string) =>
+    request('/api/chat', { method: 'POST', body: threadId ? { text, thread_id: threadId } : { text } }),
+  cancelChat: (threadId?: string) =>
+    request('/api/chat/cancel', { method: 'POST', body: threadId ? { thread_id: threadId } : {} }),
+  /* conversation topics */
+  getChatThreads: () => request('/api/chat/threads'),
+  createChatThread: (title = '') =>
+    request('/api/chat/threads', { method: 'POST', body: { title } }),
+  activateChatThread: (threadId: string) =>
+    request(`/api/chat/threads/${enc(threadId)}/activate`, { method: 'POST', body: {} }),
+  updateChatThread: (threadId: string, patch: { title?: string; archived?: boolean }) =>
+    request(`/api/chat/threads/${enc(threadId)}`, { method: 'PATCH', body: patch }),
+  deleteChatThread: (threadId: string) =>
+    request(`/api/chat/threads/${enc(threadId)}`, { method: 'DELETE', body: {} }),
 
   /* ---- projects & tasks ---- */
   getProjects: () => request('/api/projects'),
