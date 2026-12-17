@@ -447,6 +447,27 @@ class NumericArgumentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.data["waited_s"], MAX_WAIT_S)
         sleeper.assert_awaited_once_with(MAX_WAIT_S)
 
+    async def test_event_query_ignores_zero_timestamp_filters(self) -> None:
+        # Agents fill the optional integer timestamps with 0; forwarding
+        # until_ts=0 made EventLog.query drop every record (empty history).
+        result = await self.executor.run("event.query", {
+            "project_id": "p-1", "since": 0, "limit": 20,
+            "types": "", "source": "", "agent_id": "",
+            "since_ts": 0, "until_ts": 0})
+        self.assertTrue(result.ok, result.error)
+        payload = self.sys.actions("event.since")[0]
+        self.assertNotIn("since_ts", payload)
+        self.assertNotIn("until_ts", payload)
+        self.assertEqual(payload["project_id"], "p-1")
+
+        # Real positive bounds still pass through.
+        result = await self.executor.run("event.query", {
+            "project_id": "p-1", "since_ts": 1000, "until_ts": 2000})
+        self.assertTrue(result.ok, result.error)
+        payload = self.sys.actions("event.since")[-1]
+        self.assertEqual(payload["since_ts"], 1000)
+        self.assertEqual(payload["until_ts"], 2000)
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

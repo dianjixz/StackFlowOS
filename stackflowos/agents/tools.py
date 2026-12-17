@@ -1938,9 +1938,17 @@ class ToolExecutor:
             value = _arg_optional_str(args, key)
             if value:
                 payload[key] = value
+        # Models routinely fill the optional timestamp filters with 0 (the
+        # zero value of the integer schema).  ``until_ts=0`` is a real filter
+        # in ``EventLog.query`` (nothing happened before 1970), so passing it
+        # through turned every ``event.query`` into ``{"events": []}`` and hid
+        # the project's whole history.  Treat non-positive timestamps as "no
+        # bound" here; the tool's audit scope never used them for policy.
         for key in ("since_ts", "until_ts"):
             if key in args and args[key] is not None:
-                payload[key] = _arg_int(args, key, 0, minimum=0)
+                value = _arg_int(args, key, 0, minimum=0)
+                if value > 0:
+                    payload[key] = value
         return await call_ok(self.sys, "event.since", payload)
 
     async def _memory_get(self, args: dict, scope: dict) -> dict:
