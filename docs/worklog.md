@@ -571,3 +571,97 @@
   新增 `tests/test_reasoning_stream.py` 6 例；全量 **1518 passed / 1 failed / 3 skipped**
   （红仍是 `test_front_i18n`）。
 - 待 operator：重启 hub（provider/chat 是 Python 侧）+ 硬刷（产物已重建，含「思考过程」）。
+
+## 2026-12-17
+
+### 10:15–10:40 团队模式复工：线上状态核查与四条根因
+
+- 线上：`stackflowos-hub.service` active，P-3（StackFlowOS，attached-rw 仓库）状态 review/18%；
+  11 个任务：done 2（t-14/t-15）、todo 1（t-23）、blocked 8、doing/review 0；34 个 Agent 全终态；
+  15 个单元在线、0 待审批；py 进程 2026-12-04 10:04 启动，之后未重启（未加载后续工作区改动）。
+- 用户反馈：主 agents（lead/assistant）与功能 agents（architect/coder/tester/reviewer/researcher/aggregator）
+  跑不起来；权限不明确；项目里无法新建会话。
+- 已实证根因（非推测）：
+  1. **wire-safe 工具名只在原生 tool_calls 路径回译**：`ai/llm.py::LLMBrain._parse` 文本 JSON 路径裸比对
+     `payload["tool"]`。隔离 hub 复现 researcher-1 连续 3 次 `未知工具 'project_health'` failed；
+     线上 agent-coder-2 是 `未知工具 'shell_exec'`。
+  2. **打回/重置 todo 不释放认领**：t-23 被 reviewer 打回 todo 后 assignee 仍是 agent-coder-11；
+     随后 coder-12/13/14/15 连续 4 次 `CLAIM_CONFLICT`（0 步 blocked）。隔离 hub 复现同型冲突。
+  3. **capability.call 工具在真实 hub 不可用**：worker 侧按 spec.capability="capability.call" 走审批，
+     `security/capabilities.get_capability` 抛 `BAD_REQUEST: unknown capability: 'capability.call'`
+     （reviewer-5 的 tool.invoked/agent.step 证据，t-17 也记录）。
+  4. **pi 屏没有"新会话"按钮**：`usePiSession.newSession()` 与 `pi.action.new_session` 键都在，
+     header 未渲染；实测后端 `POST /api/pi/command {"type":"new_session"}` 正常（返回新 sessionId、
+     messageCount=0、thread=[]，旧 .jsonl 保留）。这也是 test_front_i18n 唯一红项（pi 17 键未用）。
+- 权限不明确的具体表象：Agent 对话/派工/项目页都不展示角色工具、审批默认值、生效规则与工作区读写模式；
+  审批规则只能在审批页最下方看到且 scope 被截断；attached-ro 的"写/shell 会被拒"没有在项目页讲清。
+- 团队模式（DSH Agent Teams）建立 4 个并行任务，写域互斥：
+  - task-1 `agent-runtime`：工具名回译、capability.call 审批桥、角色提示词（含 t-23 R1-R4、lead 重试语义）。
+  - task-2 `orchestration`：打回/重置 todo 释放认领、脏 todo 接管、终态清理、lead 重拉与重派。
+  - task-3 `pi-sessions`：新会话按钮 + 消费 17 个未用 i18n 键 + 回归（修 i18n 基线红项）。
+  - task-4 `permissions`：`GET /api/permissions` 只读视图 + Agent 对话/派工/项目详情的权限可见性。
+- Lead 保留：线上清理与重启、webassets 构建、全量测试、隔离 hub 端到端真实 LLM 验证、文档/提交。
+
+### 10:40–10:56 四个工作流并行交付、集成与门禁
+
+- **task-1 agent-runtime（bed1b7a）**：`LLMBrain` 原生/文本 JSON 共用 `_resolve_tool_name` 回译
+  wire-safe 名；`get_tool` 执行入口兼容两种写法；`agent_chat`/系统助手文本 JSON 路径同步回译；
+  `capability.call` 注册为 low 风险元能力（hub 侧 `ensure_approved` 对目标能力不变）；
+  coder/tester/lead 提示词补齐点号工具名、shell 单命令契约与 blocked 重派流程；t-23 决策文档
+  改为"已按方案 B 实施，待评审"，删除过期 patch；docs/architecture §6.1/§8.4 同步。
+- **task-2 orchestration（81f4f0e）**：`task_claim` 对 todo 一律可接管旧 assignee、doing 不可抢占；
+  `task_update` 进/回 todo 自动清 assignee/started_at/finished_at/error（显式字段优先）；
+  runner 对 blocked 重派先回 todo、doing 校验归属、killed 释放任务；app/supervisor 启动回收过期
+  roster（STALE_ROSTER）并释放其 doing/review 任务；修复重启后 allocator 从 0 复用历史 unit_id
+  导致 lead 被旧记录复用的 bug（`_fresh_work_id` + register 不复活终态行 + lead 注册清 degraded）；
+  README 补「任务认领与重派」「主管重拉」。
+- **task-3 pi-sessions（df51c24）**：pi 项目页新增「新会话」「停止本轮」按钮；newSession 用
+  sessionEpoch + 事件游标排空防旧会话回灌；17 个未用 i18n 键全部真实落地（nav.pi/app.sub.pi 迁
+  extra.ts），pi 字典 62 键 0 未用，基线 i18n 红项转绿；新增 test_front_pi_session 9 例、
+  pi_agent 2 例、event-window 1 例。
+- **task-4 permissions（445b1f3）**：新增只读 `stackflowos/permission_view.py` +
+  `GET /api/permissions?project_id=&agent_id=`（角色/工具矩阵、安全默认值、能力默认结果、
+  规则相关性、待审批、单 agent 最近拒绝/审批事件；viewer 可读、无 secrets/preview）；
+  Agent 对话侧栏「权限」卡、派工弹窗角色权限摘要、项目详情「Agent 权限」区块；
+  i18n 仅写入 agents.ts/projects.ts；test_web_permissions 15 例、test_front_permissions 15 例。
+  - 关键事实：attached-ro 的写/删/shell 拒绝发生在 `ToolExecutor._prepare`（早于策略与审批），
+    UI/API 明确展示为"直接拒绝、不进入审批"；`allow_shell=false` 同样是执行器硬拦截。
+- **集成验证**：全量 `python3 -m pytest -q tests` → **1626 passed, 3 skipped, 755 subtests**
+  （基线 1540 passed / 1 failed / 3 skipped）；`scripts/build_webui.sh` 退出 0；`webui npm test`
+  4 passed；`test_web_assets/test_front_i18n/test_front_permissions/test_front_pi_session` 42 passed。
+- Lead 补充：README 权限小节增加「权限在哪看」与 capability.call 行；docs/architecture §7 改为
+  todo 可接管旧 assignee 的认领语义；`.gitignore` 忽略 `.artifacts/`。
+
+### 11:00–11:28 真实 LLM 端到端验证与二次根因（native args 包装）
+
+- 第一次隔离 hub E2E（真 LLM、8 条项目规则、7 个计划任务 + 1 个校验任务）：
+  - 成功：researcher/architect/coder-2 完成，审查/权限/认领释放/pi new_session/操作员对话检查通过；
+    `unknown_tool_events=0`、`CLAIM_CONFLICT=0`、`unknown_capability=0`。
+  - **新根因**：lead 反复 `TOOL_LOOP`（连续 6 次 `argument 'task_id' is required (agent has no task)`）。
+    读 agent-context.db 原始 tool_calls 发现模型在 native 调用里把参数又包了一层：
+    `task_update` args=`{"args":{"task_id":"t-4","patch":{...}}}`；同一轮 `fs_list` 的
+    `{"args":{"path":"artifacts"}}` 静默列了根目录、`wait` 的 `{"args":{"seconds":60}}`
+    退回默认 5s——根因是 native 模式系统提示仍整段附带 legacy `{"tool","args"}` 协议，
+    而三个 native 调用点没有解包容错。coder-1 则真跑满 max_steps=64 后 blocked。
+- task-5 `agent-runtime`（15da408）：`ai/types.py::normalize_native_arguments` 解包单/多层
+  `args`/`arguments` 包装（capability.call 自有 args 不误拆）；接入 `LLMBrain._parse_tool_call`、
+  `agent_chat` native 分支、`chat.py` native plan；native/legacy 提示词分流（native 明确扁平参数、
+  不带 tool 字段、仅无法原生时退回 JSON）；`capability.call` 描述禁止调内置工具；
+  `_task_id_arg` 报错给出 `{"task_id":"t-4"}` 示例。新增 `tests/test_native_arguments.py`（75 subtests）。
+- 第二次隔离 hub E2E（修复后，真 LLM）：**7/7 任务全部 done，进度 100%，15 个 Agent 全 done**
+  （lead/researcher/2 architect/2 coder/tester/7 reviewer/2 aggregator），failed/blocked=0；
+  unknown_tool / CLAIM_CONFLICT / unknown_capability 均为 0；仅 1 次人工审批（含反引号的 python3 -c 探测）；
+  permissions/claim_release/pi_new_session/operator_chat 四项检查全绿。全量 pytest 1648 passed / 3 skipped。
+- task-6 `permissions`（续）：项目详情能力列表改为「默认结果 + 规则覆盖」——有放行规则显示
+  「有 N 条放行规则 / 已由 N 条规则放行」、有拒绝规则显示「有 N 条拒绝规则」，hint 说明默认=未命中规则、
+  规则按主体/范围匹配；Agent 侧栏权限卡与派工弹窗补「本项目规则 N 条」说明（不再把 p-3 有 13 条
+  规则放行的 fs.write/agent.spawn 一律标"需人工审批"）；test_front_permissions 18 例、
+  test_web_permissions 16 例。
+- task-3/7 `pi-sessions`（续）：① 首次打开 pi 页进程卡"尚未启动"竞态修复（先 state 后 status），
+  补 test_front_pi_session 1 例；② 空新会话跨重启丢失：新增 `active-session.json` marker，
+  new_session/switch/fork/clone 成功后原子写活动 sessionId，spawn 优先 `--session-id` 续接空会话，
+  marker 损坏/会话失效回退原先"最新非空 .jsonl"逻辑；test_pi_agent 16→26 例；真实 pi 1.7 probe 通过。
+  用户实测"新建会话后重启又显示旧 872 条"问题解决（验证见下）。
+- **live 状态清理（p-3）**：重启 hub 加载新代码；aggregator-106 自动运行并更新 brief；按证据复核
+  关闭 t-16/t-18/t-19/t-21/t-22/t-23（done，附操作员备注），t-13/t-17/t-20 保留 blocked 并备注
+  （可 task.update status=todo 重派 / 可由操作员决定关闭）；p-3 现为 done 8 / blocked 3 / 进度 73%。
