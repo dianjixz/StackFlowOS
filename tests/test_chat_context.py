@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import tempfile
 import time
 import unittest
@@ -62,6 +63,26 @@ class ChatContextTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(("user", "第一句话"), contents)
         self.assertIn(("assistant", "回复1"), contents)
         self.assertEqual(contents[-1], ("user", "第二句话"))
+
+    async def test_long_user_message_appears_once_and_in_full_in_prompt(self):
+        # >4000 chars: chat_context clips prompt tail entries to
+        # PER_MESSAGE_CHARS, which used to make ``_llm_reply`` append a second
+        # copy of the current user message (one clipped + one full).
+        long_text = "START" + "长" * 4987 + "END" + "字" * 5
+        self.assertEqual(len(long_text), 5000)
+        await self.app.chat.send_user(long_text)
+        await self._wait_reply("回复1")
+
+        self.assertEqual(len(self.provider.calls), 1)
+        messages, _tools = self.provider.calls[0]
+        user_messages = [m for m in messages[1:] if m["role"] == "user"]
+        self.assertEqual(len(user_messages), 1)
+        # Prefer the complete original over the clipped copy.
+        self.assertEqual(user_messages[0]["content"], long_text)
+        blob = json.dumps(messages[1:], ensure_ascii=False)
+        self.assertEqual(blob.count(long_text), 1)
+        self.assertEqual(blob.count("START"), 1)
+        self.assertEqual(blob.count("END"), 1)
 
     async def _wait_reply(self, expected: str, timeout: float = 10.0) -> None:
         deadline = time.monotonic() + timeout

@@ -5,7 +5,8 @@ messages, rolling summary and usage; the active topic is persisted; one turn per
 topic may run at once (different topics may reply in parallel), and every chat
 event carries ``thread_id`` so a background topic cannot leak into the one on
 screen.  The legacy single-thread ``chat.json`` migrates into one fixed-title
-topic and keeps its top-level ``messages``/``summary`` fields for old readers.
+topic; v2 no longer mirrors the active topic's ``messages``/``summary`` at the
+top level (old files that still carry those mirrors are read and migrated).
 """
 
 from __future__ import annotations
@@ -18,11 +19,15 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 from stackflowos.ai.types import LLMResult, Usage
 from stackflowos.app import App
 from stackflowos.config import Config, default_root
 from stackflowos.errors import BadRequest, Conflict, NotFound
+from stackflowos.session import chat as chat_module
+from stackflowos.session.chat import (AUTO_TITLE_CHARS, _clip,
+                                      _thread_from_state)
 from stackflowos.web.server import WebServer
 
 REPO = default_root()
@@ -93,8 +98,12 @@ class ChatThreadServiceTests(unittest.IsolatedAsyncioTestCase):
             await self.app.stop()
         self._tmp.cleanup()
 
-    async def _boot(self, *, legacy: dict | None = None) -> App:
-        if legacy is not None:
+    async def _boot(self, *, legacy: dict | None = None,
+                    raw_state: str | None = None) -> App:
+        if raw_state is not None:
+            self.chat_path.parent.mkdir(parents=True, exist_ok=True)
+            self.chat_path.write_text(raw_state, encoding="utf-8")
+        elif legacy is not None:
             self.chat_path.parent.mkdir(parents=True, exist_ok=True)
             self.chat_path.write_text(
                 json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
@@ -137,13 +146,29 @@ class ChatThreadServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(topic["active"])
         self.assertEqual([m["text"] for m in chat.history()], ["旧问题", "旧回答"])
         self.assertEqual(chat.context_usage()["summary_chars"], len("旧摘要"))
-        # Persisted in v2 form with the legacy top-level mirror intact.
-        raw = json.loads(self.chat_path.read_text("utf-8"))
+        # Persisted in v2 form: messages/summary live only on the thread, no
+        # top-level mirror, and the file is compact single-line JSON.
+        text = self.chat_path.read_text("utf-8")
+        raw = json.loads(text)
+        self.assertEqual(set(raw), {"version", "active_thread_id", "threads"})
         self.assertEqual(raw["version"], 2)
         self.assertEqual(raw["active_thread_id"], "th-default")
-        self.assertEqual(len(raw["messages"]), 2)
-        self.assertEqual(raw["summary"]["text"], "旧摘要")
+        self.assertNotIn("messages", raw)
+        self.assertNotIn("summary", raw)
         self.assertEqual([t["id"] for t in raw["threads"]], ["th-default"])
+        topic_raw = raw["threads"][0]
+        self.assertEqual([m["text"] for m in topic_raw["messages"]],
+                         ["旧问题", "旧回答"])
+        self.assertEqual(topic_raw["summary"]["text"], "旧摘要")
+        self.assertNotIn("\n", text)
+        old_shape = json.dumps({
+            "version": 2,
+            "active_thread_id": "th-default",
+            "messages": legacy["messages"],
+            "summary": legacy["summary"],
+            "threads": raw["threads"],
+        }, ensure_ascii=False, indent=2)
+        self.assertLess(len(text), len(old_shape))
 
     async def test_create_switch_rename_and_auto_title(self) -> None:
         app = await self._boot()
@@ -216,6 +241,37 @@ class ChatThreadServiceTests(unittest.IsolatedAsyncioTestCase):
         await self._wait_reply(topic.id, count=2)
         self.assertFalse(chat.thread_card(topic.id)["archived"])
 
+    async def test_archiving_active_when_all_other_topics_are_archived_opens_new(
+            self) -> None:
+        # Regression: ``_pick_active_thread`` used to treat archived topics as
+        # candidates, so archiving the last live topic while the others were
+        # already archived made an archived topic active and un-sendable.
+        app = await self._boot()
+        chat = app.chat
+        a_id = chat.active_thread_id
+        b = chat.create_thread()
+
+        chat.set_thread_archived(b.id, True)
+        self.assertEqual(chat.active_thread_id, a_id)
+        chat.set_thread_archived(a_id, True)
+
+        fresh_id = chat.active_thread_id
+        self.assertNotIn(fresh_id, (a_id, b.id))
+        fresh = chat.thread_card(fresh_id)
+        self.assertFalse(fresh["archived"])
+        self.assertEqual(fresh["message_count"], 0)
+        self.assertEqual(chat.history(), [])
+        # The fallback topic is live and writable.
+        await chat.send_user("新话题能发", thread_id=fresh_id)
+        history = await self._wait_reply(fresh_id)
+        self.assertEqual([m["text"] for m in history],
+                         ["新话题能发", "回复：新话题能发"])
+        self.assertEqual(chat.thread_card(fresh_id)["title"], "新话题能发")
+        cards = {card["id"]: card for card in chat.thread_cards()}
+        self.assertTrue(cards[a_id]["archived"])
+        self.assertTrue(cards[b.id]["archived"])
+        self.assertFalse(cards[fresh_id]["archived"])
+
     async def test_delete_switches_active_and_busy_topic_cannot_be_deleted(self) -> None:
         app = await self._boot()
         chat = app.chat
@@ -239,6 +295,37 @@ class ChatThreadServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(state["threads"]), 1)
         self.assertEqual(state["active_thread_id"], state["threads"][0]["id"])
         self.assertEqual(chat.history(), [])
+
+    async def test_max_threads_cap_and_soft_fallback(self) -> None:
+        app = await self._boot()
+        chat = app.chat
+        self.assertEqual(chat_module.MAX_THREADS, 100)
+        topic = chat.create_thread("第二个话题")
+        self.assertEqual(len(chat.threads_state()["threads"]), 2)
+
+        with mock.patch.object(chat_module, "MAX_THREADS", 2):
+            with self.assertRaises(Conflict) as caught:
+                chat.create_thread("超限话题")
+            self.assertEqual(caught.exception.code, "CONFLICT")
+            self.assertIn("上限", caught.exception.message)
+            self.assertEqual(len(chat.threads_state()["threads"]), 2)
+
+            # Archived topics still count toward the total cap.
+            chat.set_thread_archived(topic.id, True)
+            with self.assertRaises(Conflict):
+                chat.create_thread("归档后仍超限")
+
+            # The automatic fallback is a soft-cap exception: archiving the
+            # last live topic still leaves a fresh writable topic.
+            default_id = chat.active_thread_id
+            chat.set_thread_archived(default_id, True)
+            fresh_id = chat.active_thread_id
+            self.assertNotIn(fresh_id, (topic.id, default_id))
+            self.assertFalse(chat.thread_card(fresh_id)["archived"])
+            self.assertEqual(len(chat.threads_state()["threads"]), 3)
+        await chat.send_user("软上限兜底可发送", thread_id=fresh_id)
+        await self._wait_reply(fresh_id)
+        self.assertEqual(chat.thread_card(fresh_id)["title"], "软上限兜底可发送")
 
     async def test_two_topics_reply_in_parallel_without_crossing(self) -> None:
         app = await self._boot()
@@ -323,6 +410,191 @@ class ChatThreadServiceTests(unittest.IsolatedAsyncioTestCase):
                          ["持久化的问题", "回复：持久化的问题"])
         self.assertEqual(again.context_usage(topic.id)["context_used"], 18)
         self.assertEqual(again.context_usage(other.id)["source"], "unavailable")
+
+    async def test_legacy_v2_state_with_top_level_mirrors_is_migrated(self) -> None:
+        legacy = {
+            "version": 2,
+            "active_thread_id": "th-a",
+            # Old v2 mirrored the active topic at the top level.  It must be
+            # ignored in favour of the thread row, then dropped on next save.
+            "messages": [{"id": "mirror", "role": "user",
+                          "text": "镜像消息", "ts": 1}],
+            "summary": {"text": "镜像摘要", "up_to": "mirror", "ts": 1,
+                        "folded": 1},
+            "threads": [{
+                "id": "th-a", "title": "话题 A", "title_auto": False,
+                "created_at": 10, "updated_at": 20, "archived": False,
+                "messages": [
+                    {"id": "a1", "role": "user", "text": "话题 A 的消息", "ts": 2},
+                    {"id": "a2", "role": "assistant", "text": "话题 A 的回答",
+                     "ts": 3},
+                ],
+                "summary": {"text": "话题 A 的摘要", "up_to": "a1", "ts": 4,
+                            "folded": 1},
+                "usage": {"prompt": 5, "completion": 3, "total": 8},
+            }],
+        }
+        app = await self._boot(legacy=legacy)
+        chat = app.chat
+        self.assertEqual(chat.active_thread_id, "th-a")
+        self.assertEqual([m["text"] for m in chat.history()],
+                         ["话题 A 的消息", "话题 A 的回答"])
+        self.assertNotIn("镜像消息", [m["text"] for m in chat.history()])
+        self.assertEqual(chat.context_usage()["summary_chars"],
+                         len("话题 A 的摘要"))
+        self.assertEqual(chat.context_usage()["context_used"], 8)
+
+        text = self.chat_path.read_text("utf-8")
+        raw = json.loads(text)
+        self.assertEqual(set(raw), {"version", "active_thread_id", "threads"})
+        self.assertNotIn("messages", raw)
+        self.assertNotIn("summary", raw)
+        self.assertNotIn("\n", text)
+        self.assertEqual(raw["threads"][0]["summary"]["text"], "话题 A 的摘要")
+
+    async def test_bad_thread_rows_are_skipped_and_good_topics_kept(self) -> None:
+        state = {
+            "version": 2,
+            "active_thread_id": "th-good",
+            "threads": [
+                {"id": "th-good", "title": "好话题",
+                 "messages": [{"id": "g1", "role": "user",
+                               "text": "保留", "ts": 5}],
+                 "summary": {"text": "", "up_to": "", "ts": 0, "folded": 0},
+                 "usage": {}},
+                # Duplicate id: the first loaded row wins and the rest is
+                # skipped with a warning.
+                {"id": "th-good", "title": "重复话题",
+                 "messages": [{"id": "dup", "role": "user",
+                               "text": "重复", "ts": 6}]},
+                {"id": "th-bad-messages", "title": "坏消息",
+                 "messages": "not-a-list"},
+                {"id": "th-bad-title", "title": ["bad"]},
+                {"id": ["not", "an", "id"], "messages": []},
+                "not a row",
+                {"id": "th-bad-usage", "messages": [],
+                 "usage": {"total": "many"}},
+                {"id": "th-bad-summary", "messages": [], "summary": "oops"},
+                {"id": "th-bad-ts", "title": "坏时间戳",
+                 "created_at": "oops", "updated_at": {},
+                 "messages": [
+                     {"id": "b1", "role": "user",
+                      "text": "时间戳坏了也要保留", "ts": "bad"},
+                     {"id": "b2", "role": "assistant", "text": "回答", "ts": None},
+                     "junk message",
+                     {"id": {"x": 1}, "role": "user", "text": "坏 id 消息"},
+                 ]},
+            ],
+        }
+        with self.assertLogs("sfo.chat", level="WARNING") as captured:
+            app = await self._boot(legacy=state)
+        self.assertGreaterEqual(
+            sum("skipping invalid chat topic row" in line
+                for line in captured.output), 6)
+        self.assertTrue(any("skipping duplicate chat topic id th-good" in line
+                            for line in captured.output), captured.output)
+
+        chat = app.chat
+        cards = {card["id"]: card for card in chat.thread_cards()}
+        self.assertEqual(set(cards), {"th-good", "th-bad-ts"})
+        self.assertEqual(chat.active_thread_id, "th-good")
+        self.assertEqual([m["text"] for m in chat.history(10, thread_id="th-good")],
+                         ["保留"])
+        # Bad timestamps fall back safely: the topic and its good messages
+        # survive, while malformed message rows are skipped.
+        self.assertEqual(
+            [m["text"] for m in chat.history(10, thread_id="th-bad-ts")],
+            ["时间戳坏了也要保留", "回答"])
+        self.assertGreater(cards["th-bad-ts"]["created_at"], 0)
+        self.assertGreaterEqual(cards["th-bad-ts"]["updated_at"],
+                                cards["th-bad-ts"]["created_at"])
+        raw = json.loads(self.chat_path.read_text("utf-8"))
+        self.assertEqual({t["id"] for t in raw["threads"]},
+                         {"th-good", "th-bad-ts"})
+
+    async def test_corrupt_state_file_is_quarantined_and_hub_starts(self) -> None:
+        broken = ('{"version": 2, "active_thread_id": "th-x", '
+                  '"threads": [{"id": "th-x", "messages": [')
+        with self.assertLogs("sfo.chat", level="WARNING") as captured:
+            app = await self._boot(raw_state=broken)
+        self.assertTrue(any("corrupt" in line and "moved to" in line
+                            for line in captured.output), captured.output)
+        chat = app.chat
+        state = chat.threads_state()
+        self.assertEqual(len(state["threads"]), 1)
+        self.assertEqual(state["threads"][0]["id"], "th-default")
+        self.assertEqual(state["active_thread_id"], "th-default")
+        backups = sorted(self.chat_path.parent.glob("chat.json.corrupt-*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_text("utf-8"), broken)
+        # The fresh default topic is usable and the new state is valid v2 JSON.
+        await chat.send_user("坏文件后还能发", thread_id="th-default")
+        history = await self._wait_reply("th-default")
+        self.assertEqual([m["text"] for m in history][-2:],
+                         ["坏文件后还能发", "回复：坏文件后还能发"])
+        raw = json.loads(self.chat_path.read_text("utf-8"))
+        self.assertEqual(set(raw), {"version", "active_thread_id", "threads"})
+        self.assertEqual(raw["active_thread_id"], "th-default")
+
+    async def test_auto_title_from_first_message_is_strictly_bounded(self) -> None:
+        app = await self._boot()
+        chat = app.chat
+        topic = chat.create_thread()
+        await chat.send_user("长" * 50, thread_id=topic.id)
+        await self._wait_reply(topic.id)
+        title = chat.thread_card(topic.id)["title"]
+        self.assertEqual(len(title), AUTO_TITLE_CHARS)
+        self.assertEqual(title, "长" * 27 + "…")
+
+        punctuated = chat.create_thread()
+        await chat.send_user("第一句话。第二句话。第三句话。第四句话。"
+                             "第五句话。第六句话。", thread_id=punctuated.id)
+        await self._wait_reply(punctuated.id)
+        p_title = chat.thread_card(punctuated.id)["title"]
+        self.assertLessEqual(len(p_title), AUTO_TITLE_CHARS)
+        self.assertEqual(p_title, "第一句话。第二句话。第三句话。"
+                                  "第四句话。第五句话。…")
+        self.assertTrue(p_title.endswith("…"))
+
+
+class AutoTitleClipTests(unittest.TestCase):
+    def test_clip_budget_includes_the_ellipsis(self) -> None:
+        # AUTO_TITLE_CHARS is a total budget including the trailing ellipsis.
+        self.assertEqual(AUTO_TITLE_CHARS, 28)
+        no_punct = _clip("长" * 50, AUTO_TITLE_CHARS)
+        self.assertEqual(no_punct, "长" * 27 + "…")
+        self.assertEqual(len(no_punct), AUTO_TITLE_CHARS)
+        self.assertEqual(len(_clip("a" * 100, AUTO_TITLE_CHARS)),
+                         AUTO_TITLE_CHARS)
+        # Existing sentence-boundary behaviour is preserved when it fits.
+        text = "这是第一句比较长的结论。" + "后面还有很多很多内容" * 10
+        self.assertEqual(_clip(text, 20), "这是第一句比较长的结论。…")
+        # Punctuation right at the budget edge must not push past the limit.
+        edge = _clip("x" * 26 + "。" + "y" * 20, 28)
+        self.assertEqual(edge, "x" * 26 + "。…")
+        self.assertEqual(len(edge), 28)
+
+
+class ThreadStateParsingTests(unittest.TestCase):
+    def test_thread_from_state_falls_back_on_bad_ints_and_skips_bad_rows(self) -> None:
+        # Bad timestamps fall back safely instead of raising ``ValueError``.
+        thread = _thread_from_state({
+            "id": "th-x", "title": "好话题",
+            "created_at": "oops", "updated_at": {},
+            "messages": [], "summary": {},
+        })
+        self.assertIsNotNone(thread)
+        assert thread is not None
+        self.assertEqual(thread.id, "th-x")
+        self.assertGreater(thread.created_at, 0)
+        self.assertGreaterEqual(thread.updated_at, thread.created_at)
+        # Structurally broken rows are skipped instead of crashing the caller.
+        self.assertIsNone(_thread_from_state(None))
+        self.assertIsNone(_thread_from_state("junk"))
+        self.assertIsNone(_thread_from_state({"id": "", "messages": []}))
+        self.assertIsNone(_thread_from_state({"id": 12, "messages": []}))
+        self.assertIsNone(_thread_from_state({"id": "th-x", "messages": "bad"}))
+        self.assertIsNone(_thread_from_state({"id": "th-x", "usage": "bad"}))
 
 
 class ChatThreadHttpTests(unittest.IsolatedAsyncioTestCase):

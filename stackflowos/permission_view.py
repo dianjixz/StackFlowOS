@@ -12,7 +12,8 @@ This module projects **existing** data into one JSON-safe payload:
   defaults them, plus hard config blocks such as ``security.allow_shell=false``
   (reported as ``blocked`` because the worker executor refuses before policy);
 * the active allow/deny rules (``app.policy.list_rules``) annotated for the
-  requested project / agent;
+  requested project / agent (``scope`` values are redacted for display;
+  policy matching still uses the raw rule);
 * pending approvals and in-duty agent pending counts (``app.approvals``);
 * one agent's recent capability denials / approval events (``app.eventlog``).
 
@@ -408,16 +409,24 @@ def _capability_matrix(defaults: dict, rules: list[dict],
     for tool_name, spec in TOOLS.items():
         capability = str(getattr(spec, "capability", "") or "")
         tool_map.setdefault(capability, []).append(tool_name)
+    # A rule with ``capability="*"`` applies to every capability row; a rule
+    # naming one capability only applies to that row.  Keeping the wildcard
+    # counts separate lets each row add them once (no double counting).
+    wildcard_counts = {"allow": 0, "deny": 0}
     rules_by_capability: dict[str, dict[str, int]] = {}
     for rule in rules:
-        target = rule.get("capability")
-        keys = ["*", str(target)] if target != "*" else ["*"]
-        for key in keys:
-            bucket = rules_by_capability.setdefault(key, {"allow": 0, "deny": 0})
-            if rule.get("effect") == "allow":
-                bucket["allow"] += 1
-            elif rule.get("effect") == "deny":
-                bucket["deny"] += 1
+        effect = rule.get("effect")
+        if effect not in ("allow", "deny"):
+            continue
+        target = str(rule.get("capability") or "").strip()
+        if target == "*":
+            wildcard_counts[effect] += 1
+            continue
+        if not target:
+            continue
+        bucket = rules_by_capability.setdefault(
+            target, {"allow": 0, "deny": 0})
+        bucket[effect] += 1
 
     entries: list[dict] = []
     for name in sorted(CAPABILITIES,
@@ -428,7 +437,11 @@ def _capability_matrix(defaults: dict, rules: list[dict],
         outcome = "blocked" if blocked_by_config else _default_outcome(
             definition.risk, defaults)
         tools = sorted(tool_map.get(name, []))
-        counts = rules_by_capability.get(name, {"allow": 0, "deny": 0})
+        own = rules_by_capability.get(name, {"allow": 0, "deny": 0})
+        counts = {
+            "allow": own["allow"] + wildcard_counts["allow"],
+            "deny": own["deny"] + wildcard_counts["deny"],
+        }
         entries.append({
             "name": name,
             "risk": definition.risk,
@@ -525,14 +538,30 @@ def _agent_relevant(rule: Any, agent: Any, role_tools: list[dict]) -> bool:
 
 def _annotate_rule(rule: Any, *, project: Any, agent: Any,
                    role_tools: list[dict]) -> dict:
-    """``rule.to_dict()`` plus the relevance flags for the current filters."""
+    """``rule.to_dict()`` plus the relevance flags for the current filters.
+
+    Relevance is computed from the raw rule (matching must keep seeing the
+    real scope); the returned copy redacts ``scope`` with the same helper used
+    for approvals, so a standing "always" rule materialised from a pending
+    request that carried a credential (e.g. an ``Authorization`` header in a
+    shell command) cannot leak it through ``/api/permissions``.
+    """
     raw = _field(rule, "to_dict", None)
-    data = raw() if callable(raw) else {}
+    if callable(raw):
+        data = raw()
+    elif isinstance(rule, dict):
+        data = dict(rule)
+    else:
+        data = {}
     if not isinstance(data, dict):
         data = {}
     project_ok = _project_relevant(rule, project) if project is not None else True
     agent_ok = (_agent_relevant(rule, agent, role_tools)
                 if agent is not None else True)
+    scope = data.get("scope")
+    if not isinstance(scope, dict):
+        scope = _rule_scope(rule)
+    data["scope"] = _redact(scope)
     data.update({
         "active": True,
         "applies_to_project": bool(project_ok) if project is not None else True,

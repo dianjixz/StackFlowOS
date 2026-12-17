@@ -650,6 +650,78 @@ class PermissionsApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(after["rule_summary"]["grants"], 1)
         self.assertGreaterEqual(after["rule_summary"]["allow"], 1)
 
+    async def test_wildcard_capability_rules_count_for_every_capability(
+            self) -> None:
+        allow_all = self.app.policy.add_rule(
+            effect="allow", capability="*", principal="*",
+            scope={"project_id": self.pid}, risk_max="high",
+            note="wildcard allow")
+        deny_all = self.app.policy.add_rule(
+            effect="deny", capability="*", principal="agent-coder-*",
+            scope={"project_id": self.pid}, risk_max="high",
+            note="wildcard deny")
+        specific = self.app.policy.add_rule(
+            effect="allow", capability="fs.write", principal="*",
+            scope={"project_id": self.pid}, risk_max="high",
+            note="fs.write only")
+
+        for data in (await self.data(project_id=self.pid), await self.data()):
+            caps = {entry["name"]: entry for entry in data["capabilities"]}
+            self.assertEqual(set(caps), set(CAPABILITIES))
+            for name in CAPABILITIES:
+                # Both wildcard rules apply to every row; the specific
+                # fs.write rule only to its own row (never double-counted).
+                expected_allow = 1 + (1 if name == "fs.write" else 0)
+                self.assertEqual(caps[name]["allow_rules"], expected_allow,
+                                 name)
+                self.assertEqual(caps[name]["deny_rules"], 1, name)
+            self.assertEqual(
+                {rule["id"] for rule in data["rules"]},
+                {allow_all.id, deny_all.id, specific.id})
+
+    async def test_always_approval_rule_scope_is_redacted_in_view(self) -> None:
+        request = self.app.approvals.request(
+            principal=self.coder.id, capability="shell.exec",
+            scope={"project_id": self.pid, "cwd": str(self.workspace),
+                   "command": f'curl -H "Authorization: {SECRET_COMMAND}" '
+                              "https://example.com/"},
+            reason="fetch with header", project_id=self.pid)
+        self.assertEqual(request.status, "pending")
+        pending = await self.data(project_id=self.pid, agent_id=self.coder.id)
+        self.assertNotIn(SECRET_COMMAND,
+                         json.dumps(pending, ensure_ascii=False))
+
+        decided = self.app.approvals.decide(
+            request.id, decision="allow", mode="always",
+            by="human:operator")
+        self.assertEqual(decided.status, "approved")
+        self.assertTrue(decided.grant_id)
+        # The standing rule keeps the raw command so policy matching still
+        # works; only the permission view's copy is redacted.
+        raw_rule = next(rule for rule in
+                        self.app.policy.list_rules(active_only=True)
+                        if rule.id == decided.grant_id)
+        self.assertIn(SECRET_COMMAND, raw_rule.scope["command"])
+        self.assertEqual(raw_rule.scope["project_id"], self.pid)
+
+        data = await self.data(project_id=self.pid)
+        text = json.dumps(data, ensure_ascii=False)
+        self.assertNotIn(SECRET_COMMAND, text)
+        self.assertNotIn("sk-live-secret-abcdef123456", text)
+        shown = next(rule for rule in data["rules"]
+                     if rule["id"] == decided.grant_id)
+        self.assertIn("***", shown["scope"]["command"])
+        self.assertEqual(shown["scope"]["project_id"], self.pid)
+        self.assertTrue(shown["applies_to_project"])
+        self.assertTrue(shown["relevant"])
+        # Project payload and unfiltered view carry the redacted copy too.
+        project_rule = next(rule for rule in data["project"]["allow_rules"]
+                            if rule["id"] == decided.grant_id)
+        self.assertIn("***", project_rule["scope"]["command"])
+        unfiltered = await self.data()
+        self.assertNotIn(SECRET_COMMAND,
+                         json.dumps(unfiltered, ensure_ascii=False))
+
     # -- agent view / recent events --------------------------------------
     async def test_agent_view_tools_pending_and_recent_events(self) -> None:
         # A denied tool call carrying a secret in both preview and reason.

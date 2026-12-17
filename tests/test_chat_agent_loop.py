@@ -414,6 +414,38 @@ class ChatAgentLoopTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["tool"] for item in tools], ["unit.list"])
         self.assertEqual(tools[0]["state"], "done")
 
+    async def test_persisted_step_args_are_truncated_like_chat_step_events(self):
+        long_kind = "k" * 500
+        provider = NativeProvider([
+            call("c1", "unit_list", kind=long_kind),
+            "查完了。",
+        ])
+        self.app.chat.provider = provider
+        await self.app.chat.send_user("用超长参数查一下")
+
+        deadline = time.monotonic() + 10
+        history: list[dict] = []
+        while time.monotonic() < deadline:
+            history = self.app.chat.history(10)
+            if (history and history[-1]["role"] == "assistant"
+                    and history[-1]["text"] == "查完了。"):
+                break
+            await asyncio.sleep(0.03)
+        self.assertEqual(history[-1]["text"], "查完了。")
+        tools = (history[-1].get("meta") or {}).get("tools") or []
+        self.assertEqual([item["tool"] for item in tools], ["unit.list"])
+        shown = tools[0]["args"]["kind"]
+        self.assertLessEqual(len(shown), 120)
+        self.assertTrue(shown.endswith("…"))
+
+        # The chat.step event keeps the same clipping contract.
+        steps = self.events("chat.step")
+        self.assertEqual(steps[-1]["data"]["args"]["kind"], shown)
+        self.assertLessEqual(len(steps[-1]["data"]["args"]["kind"]), 120)
+        # The unclipped 500-char argument blob is not persisted in chat.json.
+        state_path = self.app.paths.state_dir / "state" / "chat.json"
+        self.assertNotIn(long_kind, state_path.read_text("utf-8"))
+
     # -- unit.list filters ------------------------------------------------
     async def test_unit_list_accepts_a_tier_word_in_kind(self):
         # The model passed kind="service" (a tier); an empty list made it report

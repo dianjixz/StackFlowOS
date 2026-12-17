@@ -42,12 +42,19 @@ from .operator import (ALIASES, OPERATOR_TOOLS, catalog_text,
                        native_tool_schemas, tool_names)
 
 MAX_HISTORY = 200
+#: Hard cap on topics created through :meth:`ChatService.create_thread`.  The
+#: automatic fallback topic created when the last live topic is archived or
+#: deleted is exempt (soft cap: fallback topics can push the store past
+#: ``MAX_THREADS``) so the operator is never left without a writable topic.
+MAX_THREADS = 100
 
 #: Migration target for a legacy single-thread ``chat.json`` (and the initial
 #: state dir): one topic that keeps the operator's existing history.
 DEFAULT_THREAD_ID = "th-default"
 DEFAULT_THREAD_TITLE = "历史对话"
-#: Auto-title length for a fresh topic's first user message.
+#: Auto-title length for a fresh topic's first user message.  This is a total
+#: character budget *including* the trailing ellipsis (``_clip`` reserves one
+#: char for it), so an auto title is always ``<= AUTO_TITLE_CHARS`` characters.
 AUTO_TITLE_CHARS = 28
 
 #: Fallback tool-step budget when no ``operator.max_tool_steps`` is available.
@@ -145,14 +152,22 @@ def _clip(text: str, limit: int) -> str:
 
     The old ``text[:600]`` slice cut the brief mid-token and produced the
     dangling "l" the operator saw.  Prefer the last sentence punctuation inside
-    the window, falling back to a clean ellipsis.
+    the window, falling back to a clean ellipsis.  ``limit`` is the total
+    output budget *including* the ellipsis, so an auto title with
+    ``AUTO_TITLE_CHARS`` can never exceed it.
     """
     text = (text or "").strip()
+    if limit <= 0:
+        return ""
     if len(text) <= limit:
         return text
-    window = text[:limit]
+    if limit == 1:
+        return "…"
+    # Reserve one character for the appended ellipsis.
+    budget = limit - 1
+    window = text[:budget]
     cut = max(window.rfind(ch) for ch in "。；！？\n")
-    if cut >= limit // 3:
+    if cut >= budget // 3:
         return window[:cut + 1].rstrip() + "…"
     return window.rstrip() + "…"
 
@@ -253,43 +268,95 @@ def _clean_title(value: Any, limit: int = 80) -> str:
     return _clip(text, limit)
 
 
+def _safe_int(value: Any, default: int) -> int:
+    """Coerce a persisted integer field, falling back on corrupt data."""
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 def _parse_messages(raw_messages: Any) -> list[ChatMessage]:
+    # A corrupt ``messages`` value (or one bad row inside it) must never take
+    # the whole topic — or the hub boot — down.
+    if not isinstance(raw_messages, list):
+        return []
     out: list[ChatMessage] = []
-    for raw in (raw_messages or [])[-MAX_HISTORY:]:
+    for raw in raw_messages[-MAX_HISTORY:]:
         if not isinstance(raw, dict):
             continue
-        try:
-            out.append(ChatMessage(
-                id=str(raw.get("id") or _mid()),
-                role=str(raw.get("role") or "assistant"),
-                text=str(raw.get("text") or ""),
-                ts=int(raw.get("ts") or _now_ms()),
-                agent_id=raw.get("agent_id"),
-                meta=raw.get("meta") if isinstance(raw.get("meta"), dict) else {},
-            ))
-        except (TypeError, ValueError):
+        raw_id = raw.get("id")
+        raw_role = raw.get("role")
+        raw_text = raw.get("text")
+        if raw_id is not None and not isinstance(raw_id, str):
             continue
+        if raw_role is not None and not isinstance(raw_role, str):
+            continue
+        if raw_text is not None and not isinstance(raw_text, str):
+            continue
+        raw_agent = raw.get("agent_id")
+        if raw_agent is not None and not isinstance(raw_agent, str):
+            raw_agent = str(raw_agent)
+        ts = _safe_int(raw.get("ts"), 0)
+        out.append(ChatMessage(
+            id=raw_id.strip() if isinstance(raw_id, str) and raw_id.strip()
+            else _mid(),
+            role=raw_role or "assistant",
+            text=raw_text or "",
+            ts=ts if ts > 0 else _now_ms(),
+            agent_id=raw_agent or None,
+            meta=raw.get("meta") if isinstance(raw.get("meta"), dict) else {},
+        ))
     return out
 
 
 def _thread_from_state(raw: Any) -> ChatThread | None:
+    """Build one topic from a persisted row, or ``None`` when unusable.
+
+    A corrupt row (wrong container types, missing/blank id, invalid usage) is
+    skipped so the remaining topics still load; scalar timestamps fall back
+    safely instead of raising inside ``int(...)``.
+    """
     if not isinstance(raw, dict):
         return None
-    raw_id = str(raw.get("id") or "").strip()
-    if not raw_id:
+    raw_id = raw.get("id")
+    if not isinstance(raw_id, str) or not raw_id.strip():
         return None
-    thread = ChatThread(
-        id=raw_id,
-        title=_clean_title(raw.get("title")),
+    raw_title = raw.get("title")
+    if raw_title is not None and not isinstance(raw_title, str):
+        return None
+    raw_messages = raw.get("messages")
+    if raw_messages is not None and not isinstance(raw_messages, list):
+        return None
+    raw_summary = raw.get("summary")
+    if raw_summary is not None and not isinstance(raw_summary, dict):
+        return None
+    raw_usage = raw.get("usage")
+    if raw_usage is not None and not isinstance(raw_usage, dict):
+        return None
+    try:
+        usage = Usage.from_dict(raw_usage)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    created_at = _safe_int(raw.get("created_at"), 0)
+    updated_at = _safe_int(raw.get("updated_at"), 0)
+    if created_at <= 0:
+        created_at = _now_ms()
+    if updated_at <= 0:
+        updated_at = created_at
+    return ChatThread(
+        id=raw_id.strip(),
+        title=_clean_title(raw_title),
         title_auto=bool(raw.get("title_auto", False)),
-        created_at=int(raw.get("created_at") or _now_ms()),
-        updated_at=int(raw.get("updated_at") or _now_ms()),
+        created_at=created_at,
+        updated_at=updated_at,
         archived=bool(raw.get("archived", False)),
-        messages=_parse_messages(raw.get("messages")),
-        summary=ChatSummary.from_dict(raw.get("summary")),
-        usage=Usage.from_dict(raw.get("usage")),
+        messages=_parse_messages(raw_messages),
+        summary=ChatSummary.from_dict(raw_summary),
+        usage=usage,
     )
-    return thread
 
 
 class ChatService:
@@ -323,23 +390,75 @@ class ChatService:
             self.log.debug("could not re-attach llm runtime", exc_info=True)
 
     # -- lifecycle --------------------------------------------------------
+    def _quarantine_state(self, reason: BaseException) -> None:
+        """Move an unreadable ``chat.json`` aside so startup can continue."""
+        stamp = int(time.time())
+        target = self.state_path.with_name(
+            f"{self.state_path.name}.corrupt-{stamp}")
+        suffix = 1
+        while target.exists():
+            target = self.state_path.with_name(
+                f"{self.state_path.name}.corrupt-{stamp}-{suffix}")
+            suffix += 1
+        try:
+            self.state_path.replace(target)
+        except OSError:
+            self.log.warning(
+                "chat state %s is corrupt (%s) and could not be moved aside; "
+                "starting fresh", self.state_path, reason, exc_info=True)
+            return
+        self.log.warning(
+            "chat state %s is corrupt (%s); moved to %s and starting fresh",
+            self.state_path, reason, target)
+
     async def start(self) -> None:
-        data = read_json(self.state_path, default=None)
+        data: Any = None
+        readable = False
+        try:
+            data = read_json(self.state_path, default=None)
+            readable = self.state_path.exists()
+        except ValueError as exc:
+            # A truncated or otherwise unreadable chat.json must never block
+            # the hub from booting: keep it for inspection and start clean.
+            self._quarantine_state(exc)
+        if readable and not isinstance(data, dict):
+            self._quarantine_state(ValueError(
+                f"chat state root is {type(data).__name__}"))
+            data = None
         self._threads = {}
         self._active_thread_id = ""
         raw_threads = data.get("threads") if isinstance(data, dict) else None
-        if isinstance(raw_threads, list) and raw_threads:
-            for raw in raw_threads:
-                thread = _thread_from_state(raw)
-                if thread is not None and thread.id not in self._threads:
-                    self._threads[thread.id] = thread
-            active = str(data.get("active_thread_id") or "") if isinstance(data, dict) else ""
+        if raw_threads is not None and not isinstance(raw_threads, list):
+            self.log.warning(
+                "chat state %s has a non-list 'threads' field; ignoring it",
+                self.state_path)
+            raw_threads = None
+        if raw_threads:
+            for index, raw in enumerate(raw_threads):
+                try:
+                    thread = _thread_from_state(raw)
+                except Exception:  # noqa: BLE001 - one bad row must not block boot
+                    self.log.warning("skipping unreadable chat topic row #%d",
+                                     index, exc_info=True)
+                    continue
+                if thread is None:
+                    self.log.warning("skipping invalid chat topic row #%d",
+                                     index)
+                    continue
+                if thread.id in self._threads:
+                    self.log.warning("skipping duplicate chat topic id %s",
+                                     thread.id)
+                    continue
+                self._threads[thread.id] = thread
+            active = (str(data.get("active_thread_id") or "")
+                      if isinstance(data, dict) else "")
             if active in self._threads:
                 self._active_thread_id = active
         if not self._threads:
-            # A legacy v1 file ({messages, summary}) or a fresh state dir
-            # migrates into one topic.  Its title is fixed so the next message
-            # cannot rename years of history.
+            # A legacy v1 file ({messages, summary}), an old v2 file whose
+            # thread rows were all unusable, or a fresh state dir migrates into
+            # one topic.  Its title is fixed so the next message cannot rename
+            # years of history.
             thread = ChatThread(
                 id=DEFAULT_THREAD_ID, title=DEFAULT_THREAD_TITLE,
                 title_auto=False, created_at=_now_ms(), updated_at=_now_ms(),
@@ -439,12 +558,14 @@ class ChatService:
 
     def _pick_active_thread(self, *, exclude: set[str] | None = None) -> str:
         skip = exclude or set()
+        # Only a live (non-archived) topic can be active: an archived topic is
+        # read-only and sending into it raises Conflict.  When every remaining
+        # topic is archived the caller creates a fresh empty one instead.
         candidates = [thread for thread in self._threads.values()
-                      if thread.id not in skip]
+                      if thread.id not in skip and not thread.archived]
         if not candidates:
             return ""
         candidates.sort(key=lambda thread: (
-            1 if thread.archived else 0,
             -int(thread.updated_at or 0),
             thread.id,
         ))
@@ -455,6 +576,10 @@ class ChatService:
         if candidate:
             self._active_thread_id = candidate
             return
+        # Soft cap: the fallback topic is exempt from MAX_THREADS so archiving
+        # or deleting the last live topic always leaves a writable topic; the
+        # store may exceed MAX_THREADS if fallback topics are later archived.
+        # ``create_thread`` is the hard gate.
         fresh = self._new_empty_thread()
         self._threads[fresh.id] = fresh
         self._active_thread_id = fresh.id
@@ -513,6 +638,10 @@ class ChatService:
 
     def create_thread(self, title: str | None = None,
                       *, activate: bool = True) -> ChatThread:
+        if len(self._threads) >= MAX_THREADS:
+            raise Conflict(
+                f"话题数量已达上限（{MAX_THREADS} 个）；请先删除不再需要的话题。",
+                detail={"max_threads": MAX_THREADS, "threads": len(self._threads)})
         thread = self._new_empty_thread(title=title or "")
         self._threads[thread.id] = thread
         if activate:
@@ -805,17 +934,17 @@ class ChatService:
     def _save(self) -> None:
         try:
             active = self._active_thread()
+            # v2 stores only the topic list (messages and the rolling summary
+            # live on each thread).  The old top-level mirror duplicated the
+            # active transcript and summary, so dropping it plus writing
+            # compact JSON keeps chat.json significantly smaller.
             payload = {
                 "version": 2,
                 "active_thread_id": active.id,
-                # Legacy top-level fields mirror the active topic so existing
-                # readers (and pre-topic tools) keep working.
-                "messages": [m.to_dict() for m in active.messages],
-                "summary": active.summary.to_dict(),
                 "threads": [thread.to_state()
                             for thread in self._threads.values()],
             }
-            write_json(self.state_path, payload)
+            write_json(self.state_path, payload, compact=True)
         except Exception:
             self.log.exception("could not persist chat history")
 
@@ -1548,8 +1677,24 @@ class ChatService:
         )
         messages = [{"role": "system", "content": system}]
         history = self._prompt_history()
-        if not history or history[-1].get("role") != "user" or \
-                history[-1].get("content") != text:
+        # ``tail_messages`` clips a long message to PER_MESSAGE_CHARS, so the
+        # old ``history[-1]["content"] != text`` check appended a second copy
+        # of any >4000-char user turn.  When the current turn is already the
+        # newest live user row, reuse its prompt slot and put the complete
+        # original text there: one current-user message, never duplicated.
+        rows = self._rows(self._current_thread())
+        last_row = rows[-1] if rows else {}
+        cleaned = text.strip()
+        current_in_history = (
+            bool(cleaned)
+            and isinstance(last_row, dict)
+            and str(last_row.get("role") or "") == "user"
+            and str(last_row.get("text") or "").strip() == cleaned
+        )
+        if (current_in_history and history
+                and history[-1].get("role") == "user"):
+            history[-1] = {"role": "user", "content": text}
+        else:
             history.append({"role": "user", "content": text})
         messages.extend(history)
         return await self._agent_loop(messages, text=text, native=native,
@@ -1845,7 +1990,10 @@ class ChatService:
         if turn is not None:
             turn.steps.append({
                 "step": step, "tool": tool, "name": tool,
-                "args": dict(args or {}),
+                # Persisted with the reply as ``meta.tools``: reuse the same
+                # args clipping as the live chat.step event so a large
+                # argument blob cannot bloat chat.json.
+                "args": _short_args(args),
                 "state": "done" if ok else "error",
                 "summary": _clip(str(summary or ""), 200),
             })

@@ -7,9 +7,12 @@
 # chat.json recorded that it had happened.
 #
 # The contract here mirrors what worker agents already do (agents/context.py and
-# ai/llm.py), adapted to the chat state file:
+# ai/llm.py), adapted to the chat state:
 #
-# * every message stays in chat.json, so the UI keeps the full transcript;
+# * each topic keeps its newest ``MAX_HISTORY`` (200) messages in chat.json so
+#   the UI keeps the visible transcript; appending past that trims from the
+#   front, and older turns only survive the trim once compaction has folded
+#   them into the rolling summary (compaction never rewrites the transcript);
 # * once the un-summarised tail crosses COMPACT_AT_TOKENS the oldest turns are
 #   folded into one running summary written by the model itself;
 # * the prompt is [summary] + newest turns within TAIL_TOKENS;
@@ -76,8 +79,10 @@ class ChatSummary:
 
     @classmethod
     def from_state(cls, state: Any) -> "ChatSummary":
-        # The state file is {"messages": [...], "summary": {...}}.  Files written
-        # before this module have no summary key, which is a valid empty summary.
+        # Legacy v1 chat.json is a single topic: {"messages": [...],
+        # "summary": {...}}.  Current v2 files store the summary on each thread
+        # and no longer mirror it at the top level; pre-summary files have no
+        # summary key, which is a valid empty summary.
         if not isinstance(state, dict):
             return cls()
         return cls.from_dict(state.get("summary"))
@@ -89,7 +94,9 @@ class ChatSummary:
 
 
 def state_payload(messages: list[dict], summary: ChatSummary) -> dict:
-    # chat.json holds the transcript the UI renders plus the rolling summary.
+    # Legacy v1 state shape ({messages, summary}), kept for migration tooling
+    # and round-trip tests.  Current v2 chat.json stores messages and the
+    # summary inside each thread; there is no top-level mirror anymore.
     return {"messages": list(messages), "summary": summary.to_dict()}
 
 

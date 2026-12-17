@@ -15,6 +15,7 @@ from pathlib import Path
 from stackflowos.config import default_root
 from stackflowos.session import chat_context as cc
 from stackflowos.session.chat import ChatMessage, ChatService, _mid
+from stackflowos.util.jsonio import write_json
 
 REPO = default_root()
 
@@ -193,9 +194,27 @@ class ChatCompactionServiceTests(unittest.IsolatedAsyncioTestCase):
         await self.service.start()
         self._seed(self.service, 60)
         await self.service._maybe_compact()
-        raw = json.loads(self.state.read_text(encoding="utf-8"))
-        self.assertTrue(raw["summary"]["up_to"])
-        self.assertEqual(len(raw["messages"]), len(self.service._messages))
+        text = self.state.read_text(encoding="utf-8")
+        raw = json.loads(text)
+        # v2 keeps only version/active_thread_id/threads: no top-level mirror.
+        self.assertEqual(set(raw), {"version", "active_thread_id", "threads"})
+        self.assertNotIn("messages", raw)
+        self.assertNotIn("summary", raw)
+        self.assertEqual(len(raw["threads"]), 1)
+        thread = raw["threads"][0]
+        self.assertTrue(thread["summary"]["up_to"])
+        self.assertEqual(len(thread["messages"]), len(self.service._messages))
+        # Compact single-line JSON plus dropped mirror is smaller than the old
+        # pretty v2 shape (which duplicated the active transcript/summary).
+        self.assertNotIn("\n", text)
+        old_shape = json.dumps({
+            "version": 2,
+            "active_thread_id": raw["active_thread_id"],
+            "messages": thread["messages"],
+            "summary": thread["summary"],
+            "threads": raw["threads"],
+        }, ensure_ascii=False, indent=2)
+        self.assertLess(len(text), len(old_shape))
 
         again = self._service()
         await again.start()
@@ -212,6 +231,43 @@ class ChatCompactionServiceTests(unittest.IsolatedAsyncioTestCase):
         await restored.start()
         self.assertEqual(restored._summary.text, "")
         self.assertEqual(len(restored._messages), 1)
+
+    async def test_legacy_v2_state_with_mirrors_migrates_to_thread_only(self) -> None:
+        legacy = self.tmp / "legacy-v2.json"
+        legacy.write_text(json.dumps({
+            "version": 2,
+            "active_thread_id": "th-old",
+            "messages": [{"id": "mirror", "role": "user",
+                          "text": "镜像消息", "ts": 1}],
+            "summary": {"text": "镜像摘要", "up_to": "mirror", "ts": 1,
+                        "folded": 1},
+            "threads": [{
+                "id": "th-old", "title": "旧话题", "title_auto": False,
+                "created_at": 100, "updated_at": 200, "archived": False,
+                "messages": [
+                    {"id": "m1", "role": "user", "text": "真实消息", "ts": 1},
+                    {"id": "m2", "role": "assistant", "text": "真实回答", "ts": 2},
+                ],
+                "summary": {"text": "真实摘要", "up_to": "m1", "ts": 3,
+                            "folded": 1},
+                "usage": {"prompt": 10, "completion": 5, "total": 15},
+            }],
+        }, ensure_ascii=False), encoding="utf-8")
+        restored = self._service(legacy)
+        await restored.start()
+        self.assertEqual(restored.active_thread_id, "th-old")
+        self.assertEqual([m["text"] for m in restored.history()],
+                         ["真实消息", "真实回答"])
+        self.assertEqual(restored._summary.text, "真实摘要")
+        self.assertEqual(restored._summary.up_to, "m1")
+        text = legacy.read_text(encoding="utf-8")
+        raw = json.loads(text)
+        self.assertEqual(set(raw), {"version", "active_thread_id", "threads"})
+        self.assertNotIn("\n", text)
+        self.assertEqual(raw["threads"][0]["id"], "th-old")
+        self.assertEqual(raw["threads"][0]["summary"]["text"], "真实摘要")
+        self.assertEqual([m["text"] for m in raw["threads"][0]["messages"]],
+                         ["真实消息", "真实回答"])
 
     async def test_short_session_does_not_compact(self) -> None:
         await self.service.start()
@@ -234,6 +290,36 @@ class ChatCompactionServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(usage["source"], "unavailable")
         self.assertEqual(usage["summary_folded"], state["summary_folded"])
         self.assertIn("chat.compacted", [kind for kind, _ in self.events.items])
+
+
+class JsonWriteTests(unittest.TestCase):
+    def test_write_json_default_pretty_and_compact(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            payload = {"version": 2, "items": [1, 2], "text": "中文"}
+            pretty = root / "pretty.json"
+            compact = root / "compact.json"
+            shorthand = root / "shorthand.json"
+            write_json(pretty, payload)
+            write_json(compact, payload, compact=True)
+            write_json(shorthand, payload, indent=None)
+
+            pretty_text = pretty.read_text("utf-8")
+            compact_text = compact.read_text("utf-8")
+            self.assertEqual(json.loads(pretty_text), payload)
+            self.assertEqual(json.loads(compact_text), payload)
+            # Default stays byte-identical to the historical indent=2 output.
+            self.assertEqual(
+                pretty_text,
+                json.dumps(payload, ensure_ascii=False, indent=2))
+            self.assertIn("\n  ", pretty_text)
+            # compact=True and indent=None both write one-line tight JSON.
+            expected = json.dumps(payload, ensure_ascii=False,
+                                  separators=(",", ":"))
+            self.assertEqual(compact_text, expected)
+            self.assertEqual(shorthand.read_text("utf-8"), expected)
+            self.assertNotIn("\n", compact_text)
+            self.assertLess(len(compact_text), len(pretty_text))
 
 
 if __name__ == "__main__":

@@ -85,14 +85,27 @@ class Counter:
 # json files
 # ---------------------------------------------------------------------------
 
-def write_json(path: Path, obj: Any) -> None:
-    """Atomically replace ``path`` with the JSON representation of ``obj``."""
+def write_json(path: Path, obj: Any, indent: int | None = 2,
+               compact: bool = False) -> None:
+    """Atomically replace ``path`` with the JSON representation of ``obj``.
+
+    The default keeps the historical pretty-printed ``indent=2`` output so
+    existing state files stay readable and unchanged.  Pass ``compact=True``
+    (or ``indent=None``) for a one-line representation with no separator
+    padding: large state files such as the chat transcript are persisted in
+    this shape to keep them small.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(obj, fh, ensure_ascii=False, indent=2, default=_default)
+            if compact or indent is None:
+                json.dump(obj, fh, ensure_ascii=False, separators=(",", ":"),
+                          default=_default)
+            else:
+                json.dump(obj, fh, ensure_ascii=False, indent=indent,
+                          default=_default)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_name, path)
